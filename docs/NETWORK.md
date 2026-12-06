@@ -49,12 +49,26 @@ hammer two echo providers and the Cloudflare API.
 `deploy/network/install-wg-endpoint.sh` covers the other half: wg-easy bakes the
 endpoint into every client config it generates and keeps that value in its own
 SQLite state, so a config downloaded later would dial whatever address was
-current at install time. `huou07-wg-endpoint.service` rewrites the stored value
-to the hostname once per boot. Its drop-in
-(`10-after-kiri-wg-easy.conf`) orders it after the unit that actually creates
-`wg0`, because rewriting before the interface exists races the container. The
-report mode is read-only; only `--apply` writes, and every write is backed up
-and read back.
+current at install time. `ts-wg-endpoint.service` rewrites the stored value to
+the hostname once per boot. Its drop-in (`10-after-kiri-wg-easy.conf`) orders it
+after the unit that actually creates `wg0`, because rewriting before the
+interface exists races the container. The report mode is read-only; only
+`--apply` writes, and every write is backed up and read back.
+
+The endpoint has no fallback value. `--apply` refuses to run when
+`WG_ENDPOINT_HOST` is unset, because the fallback used to be the documentation
+placeholder: a unit whose `EnvironmentFile` was missing would write
+`vpn.example.com` into the live database, and the read-back check could not tell
+that apart from a real record, so every client config regenerated afterwards
+dialled a name that does not resolve. The record and endpoint live in
+`/etc/turtle-shell/ddns.env` (0600 root); the installer creates it only when it is
+absent and never rewrites one that already names this deployment.
+
+The wg-easy state directory keeps its own name, `/var/lib/huou07-wg-easy`,
+because the container mounts that path as `/etc/wireguard`: renaming it is a
+container change, not a unit rename. `kiri-wg-easy.service`, `huou07-ddns.timer`
+and the `-wg-easy-status` collector keep their names for the same reason — each
+is either a container identity or a unit whose state a rename would orphan.
 
 ## Client side
 

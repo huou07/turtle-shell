@@ -6,20 +6,24 @@
 # address, so a regenerated config dialled an address that had already moved.
 # This unit rewrites the stored value to the DDNS hostname once per boot.
 #
-# Ordering matters: kiri-wg-easy.service is the unit that actually creates wg0
-# here, and the drop-in orders this unit after it so the rewrite never races the
-# container. Adjust the drop-in if the wg0-producing unit has another name.
+# Ordering matters: the unit that creates wg0 differs per host, and the drop-in
+# orders the rewrite after it so a boot-time run never races the container.
 #
-# Usage: sudo deploy/network/install-wg-endpoint.sh vpn.example.com
+# The record and the endpoint name come from /etc/turtle-shell/ddns.env, which
+# this script only creates when it is missing; an existing file is never
+# rewritten, because it holds this deployment's private record.
+#
+# Usage: sudo deploy/network/install-wg-endpoint.sh [vpn.example.com]
 set -euo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 RECORD=${1:-}
-LIB=/usr/local/libexec/huou07-net
+LIB=/usr/local/libexec/ts-net
 ENVF=/etc/turtle-shell/ddns.env
+UNIT=ts-wg-endpoint.service
+LEGACY=huou07-wg-endpoint.service
 
 [[ $(id -u) -eq 0 ]] || { echo "run as root (sudo $0)" >&2; exit 1; }
-[[ -n $RECORD ]] || { echo "usage: sudo $0 <record name, e.g. vpn.example.com>" >&2; exit 1; }
 
 echo "== installing $LIB/wg_endpoint.py"
 install -d -o root -g root -m 0755 "$LIB"
@@ -27,24 +31,42 @@ install -o root -g root -m 0755 "$REPO/deploy/network/wg_endpoint.py" "$LIB/wg_e
 
 install -d -o root -g root -m 0700 /etc/turtle-shell
 if [[ ! -f $ENVF ]]; then
+  [[ -n $RECORD ]] || { echo "usage: sudo $0 <record name> (no $ENVF yet)" >&2; exit 1; }
   printf 'DDNS_RECORD=%s\nWG_ENDPOINT_HOST=%s\nDDNS_IPV6_ONLY=1\n' "$RECORD" "$RECORD" >"$ENVF"
   chmod 600 "$ENVF"
+  echo "== wrote $ENVF"
 elif ! grep -q '^WG_ENDPOINT_HOST=' "$ENVF"; then
-  echo "WG_ENDPOINT_HOST=$RECORD" >>"$ENVF"
+  # An existing file keeps its record; only a missing endpoint line is added,
+  # from the record it already names.
+  existing=$(sed -n 's/^DDNS_RECORD=//p' "$ENVF" | head -1)
+  [[ -n $existing ]] || { echo "$ENVF has no DDNS_RECORD; add one before installing" >&2; exit 1; }
+  echo "WG_ENDPOINT_HOST=$existing" >>"$ENVF"
+  echo "== added WG_ENDPOINT_HOST to $ENVF"
+else
+  echo "== keeping existing $ENVF"
 fi
 
 echo "== writing unit and drop-in"
 install -o root -g root -m 0644 \
-  "$REPO/deploy/systemd/huou07-wg-endpoint.service" \
-  /etc/systemd/system/huou07-wg-endpoint.service
-install -d -o root -g root -m 0755 /etc/systemd/system/huou07-wg-endpoint.service.d
+  "$REPO/deploy/systemd/$UNIT" \
+  "/etc/systemd/system/$UNIT"
+install -d -o root -g root -m 0755 "/etc/systemd/system/$UNIT.d"
 install -o root -g root -m 0644 \
-  "$REPO/deploy/systemd/huou07-wg-endpoint.service.d/10-after-kiri-wg-easy.conf" \
-  /etc/systemd/system/huou07-wg-endpoint.service.d/10-after-kiri-wg-easy.conf
+  "$REPO/deploy/systemd/$UNIT.d/10-after-kiri-wg-easy.conf" \
+  "/etc/systemd/system/$UNIT.d/10-after-kiri-wg-easy.conf"
+
+# The old name is retired in the same step so two units cannot both rewrite the
+# endpoint with different environments.
+if [[ -f /etc/systemd/system/$LEGACY ]]; then
+  echo "== retiring the legacy $LEGACY"
+  systemctl disable --now "$LEGACY" 2>/dev/null || true
+  rm -f "/etc/systemd/system/$LEGACY"
+  rm -rf "/etc/systemd/system/$LEGACY.d"
+fi
 
 systemctl daemon-reload
-systemctl enable huou07-wg-endpoint.service
+systemctl enable "$UNIT"
 
 echo "== report (read-only)"
-WG_ENDPOINT_HOST="$RECORD" /usr/bin/python3 "$LIB/wg_endpoint.py" || true
-echo "== done. Apply once with: sudo systemctl start huou07-wg-endpoint.service"
+/usr/bin/python3 "$LIB/wg_endpoint.py" || true
+echo "== done. Apply once with: sudo systemctl start $UNIT"

@@ -5,6 +5,45 @@ ARCHITECTURE, source coverage in IMPLEMENTATION and dated evidence below.
 Vocabulary: planned, in progress, implemented, CI-verified, owner-accepted, blocked.
 A check or source artifact never implies owner acceptance.
 
+## Retire the two namespaced services, 2026-12-06 — implemented, applied
+
+The owner asked for the two names the previous slice left alone to be renamed and
+for the host to keep working afterwards. Investigation first corrected both
+premises:
+
+- `huou07-dsh-link` was already **inert on this host**: no such group, no such
+  directory, and DSH takes its login link from
+  `DSH_URL_FILE=/home/huou07/.local/share/turtle-shell/run/dsh-url`. The rename is
+  therefore hygiene, and it cannot break DSH because nothing reads it.
+- `huou07-wg-endpoint.service` is **not** the DDNS updater. It rewrites the
+  endpoint `wg-easy.db` bakes into client configs. The unit that republishes the
+  IPv6 address after a power cut is `huou07-ddns.timer`, which keeps its name.
+
+Done: `huou07-wg-endpoint.service` → `ts-wg-endpoint.service` (drop-in follows),
+`/usr/local/libexec/huou07-net` → `ts-net`, `huou07-dsh-link` →
+`/run/ts/dsh-link` with group `ts-dsh-link`, and the launcher default plus the
+rollback quarantine moved with them. The installed boot-check copy was refreshed
+so it probes the new unit name.
+
+A real defect was fixed before any rename: `wg_endpoint.py` defaulted the endpoint
+to `vpn.example.com`, so a unit whose `EnvironmentFile` was absent would write
+that placeholder into the live database and every regenerated client config would
+dial a name that does not resolve. The read-back check could not catch it because
+it only compares the database with the value just written. `--apply` now refuses
+when `WG_ENDPOINT_HOST` is unset, with a unit test.
+
+Deliberately not renamed, each for a stated reason: `/var/lib/huou07-wg-easy` (the
+container mounts it as `/etc/wireguard`; renaming is a container change),
+`kiri-wg-easy.service` (container identity), `huou07-ddns.timer` and
+`huou07-wg-easy-status` (a rename would orphan live state).
+
+Verified after the switch: `ts-wg-endpoint.service` enabled and active with
+`status=0/SUCCESS` and `result=unchanged`; a restart of `kiri-wg-easy.service`
+recreated wg0 and the endpoint read back unchanged with the DDNS record intact;
+peer `IrzOwQF…` re-handshook and transferred bytes within two minutes; over the
+tunnel `10.8.0.1:8765` returned 200, `:4000` 200 and `:3080` a token redirect;
+`make check` exit 0 (140 Python, 63 Rust) and the framework gate OK.
+
 ## Install card removal, owner-agnostic code and publication of 0.3.17, 2026-12-05 — implemented, released
 
 Two owner follow-ups after 0.3.16. First, the Settings `Install` card was slop:
@@ -19,8 +58,7 @@ resolves `TS_OWNER` or the effective uid through NSS and `current_home()` does t
 same for `HOME`, replacing four literal fallbacks in `helper.rs`, `paths.rs` and
 `api.rs`. Unit-name derivation, the WireGuard probe and `web/app.py` take their
 owner prefix from `TS_OWNER`; the systemd placeholder is `my-app.service`.
-`deploy/` was left alone on the owner's instruction: `huou07-dsh-link` and
-`huou07-wg-endpoint.service` stay as they are.
+`deploy/` was left alone in that slice; it was renamed in the follow-up below.
 
 CI then caught a real regression in that cleanup. `TS_OWNER` names the sign-in
 account, but the filer that reads Storage needs the account that owns the files;

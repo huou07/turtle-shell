@@ -81,3 +81,24 @@ class PlanTests(unittest.TestCase):
         )
         with self.assertRaises(wge.EndpointError):
             wge.plan(connection, 'vpn.example.com', 25)
+
+
+class MissingEndpointTests(unittest.TestCase):
+    def test_an_unset_endpoint_is_refused_instead_of_writing_a_placeholder(self):
+        # A missing WG_ENDPOINT_HOST used to fall back to the documentation
+        # placeholder, and `--apply` then wrote it into the live database where
+        # the read-back check could not tell it apart from a real record. Every
+        # client config regenerated afterwards dialled a name that does not
+        # resolve. Refusing is the only safe answer, and it must refuse before
+        # touching the file, so the path here does not exist.
+        import argparse
+
+        args = argparse.Namespace(
+            endpoint=None,
+            keepalive=25,
+            db=Path('/nonexistent/wg-easy.db'),
+            apply=True,
+            restart=False,
+        )
+        with self.assertRaises(wge.EndpointError):
+            wge.run(args)

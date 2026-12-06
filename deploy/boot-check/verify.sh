@@ -43,7 +43,7 @@ R="$OUT/latest.txt"
   echo
 
   echo "-- units --"
-  for u in huou07-ddns.timer kiri.service kiri-wg-easy.service huou07-wg-endpoint.service cloudflared.service; do
+  for u in huou07-ddns.timer kiri.service kiri-wg-easy.service ts-wg-endpoint.service cloudflared.service; do
     printf '  %-28s %s/%s\n' "$u" "$(systemctl is-enabled "$u" 2>&1)" "$(systemctl is-active "$u" 2>&1)"
   done
   echo "  Turtle Shell helper (user unit): $(systemctl --machine=huou07@.host --user is-active turtle-shell-helper.service 2>&1)"

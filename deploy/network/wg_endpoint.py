@@ -25,7 +25,12 @@ from pathlib import Path
 
 DB = Path("/var/lib/huou07-wg-easy/wg-easy.db")
 BACKUP_DIR = Path("/var/lib/huou07-wg-easy/backups")
-ENDPOINT = os.environ.get("WG_ENDPOINT_HOST", "vpn.example.com")
+# No default on purpose. A missing environment used to fall back to the
+# documentation placeholder, and `--apply` then wrote that placeholder into the
+# live database: every client config regenerated afterwards dialled a hostname
+# that does not resolve, and the read-back check still reported success because
+# it only compares the database with the value it just wrote.
+ENDPOINT = os.environ.get("WG_ENDPOINT_HOST") or None
 KEEPALIVE = 25
 UNIT = "huou07-wg-easy.service"
 
@@ -148,6 +153,10 @@ def restart(runner, unit: str = UNIT, timeout: int = 60) -> None:
 
 
 def run(args) -> int:
+    if not args.endpoint:
+        raise EndpointError(
+            "WG_ENDPOINT_HOST is not set; refusing to write a placeholder endpoint"
+        )
     endpoint = validate_endpoint(args.endpoint)
     keepalive = validate_keepalive(args.keepalive)
     connection = sqlite3.connect(f"file:{args.db}?mode=rwc", uri=True)
@@ -196,7 +205,11 @@ def run(args) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--endpoint", default=ENDPOINT)
+    parser.add_argument(
+        "--endpoint",
+        default=ENDPOINT,
+        help="DDNS name clients dial; required unless WG_ENDPOINT_HOST is set",
+    )
     parser.add_argument("--keepalive", type=int, default=KEEPALIVE)
     parser.add_argument("--db", type=Path, default=DB)
     parser.add_argument(

@@ -47,7 +47,7 @@ def dsh_login_page_ready(base_url: str, token_file: Path) -> bool:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--opencode-env", type=Path, required=True)
-    parser.add_argument("--dsh-token-file", type=Path, default=Path("/run/huou07-dsh-link/url"))
+    parser.add_argument("--dsh-token-file", type=Path, default=Path("/run/ts/dsh-link/url"))
     parser.add_argument("--dsh-url", default="http://127.0.0.1:3080")
     parser.add_argument("--dashboard-url", default="http://127.0.0.1:8765/api/health")
     # 4097 is the OpenCode server itself; 4096 is the helper's authenticated
