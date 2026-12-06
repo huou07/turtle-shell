@@ -2,10 +2,11 @@
 Description=Keep the wg-easy client template pointed at the DDNS hostname
 Documentation=https://github.com/huou07/turtle-shell/blob/main/docs/SECURITY.md
 # wg-easy rewrites wg0.conf from its database, so the database must be corrected
-# after wg-easy is up; nothing needs to be restarted, because the endpoint value
-# is only read when a client configuration is generated.
-After=huou07-wg-easy.service network-online.target
-Wants=huou07-wg-easy.service network-online.target
+# after wg-easy is up. Nothing needs restarting: the endpoint is only read when a
+# client configuration is generated. The unit that actually creates wg0 is named
+# by the drop-in, because the provider of that interface differs per host.
+After=network-online.target
+Wants=network-online.target
 # One shot per boot; nothing here is worth retry storms.
 StartLimitIntervalSec=600
 StartLimitBurst=3
@@ -16,7 +17,7 @@ RemainAfterExit=yes
 # The endpoint hostname is a private deployment identifier; it is supplied from
 # this owner-only file (0600 root) instead of being hardcoded in the repository.
 EnvironmentFile=-/etc/turtle-shell/ddns.env
-ExecStart=/usr/bin/python3 /usr/local/libexec/huou07-net/wg_endpoint.py --apply
+ExecStart=/usr/bin/python3 /usr/local/libexec/ts-net/wg_endpoint.py --apply
 User=root
 Group=root
 UMask=0077
@@ -24,6 +25,8 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=full
 ProtectHome=yes
+# wg-easy's own state directory: the container mounts it as /etc/wireguard, so
+# this path is the container's identity and does not follow the unit rename.
 ReadWritePaths=/var/lib/huou07-wg-easy
 
 [Install]

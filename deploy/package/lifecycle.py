@@ -208,8 +208,8 @@ def rollback():
 
 def configure():
     if LIVE:
-        if subprocess.run(['getent', 'group', 'huou07-dsh-link'], stdout=subprocess.DEVNULL).returncode:
-            subprocess.run(['addgroup', '--system', 'huou07-dsh-link'], check=True, stdout=subprocess.DEVNULL)
+        if subprocess.run(['getent', 'group', 'ts-dsh-link'], stdout=subprocess.DEVNULL).returncode:
+            subprocess.run(['addgroup', '--system', 'ts-dsh-link'], check=True, stdout=subprocess.DEVNULL)
         result = subprocess.run(['getent', 'passwd', 'turtle-shell'], capture_output=True, text=True)
         if result.returncode:
             subprocess.run(['adduser', '--system', '--group', '--no-create-home', '--home', '/nonexistent', 'turtle-shell'], check=True, stdout=subprocess.DEVNULL)

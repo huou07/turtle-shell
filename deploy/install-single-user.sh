@@ -270,7 +270,7 @@ log "Removing retired legacy accounts and groups"
 for user in turtle-shell ts-lab dsh-worker codex-worker opencode-worker lab-owner; do
   sudo userdel "$user" 2>/dev/null || true
 done
-for group in turtle-shell huou07-dsh-link dsh-worker codex-worker opencode-worker; do
+for group in turtle-shell ts-dsh-link huou07-dsh-link dsh-worker codex-worker opencode-worker; do
   sudo groupdel "$group" 2>/dev/null || true
 done
 
@@ -281,7 +281,7 @@ sudo rm -rf /etc/turtle-shell /etc/systemd/system/ts-dsh.service.d \
   /var/lib/ts-lab-home /var/lib/lab-owner-home /var/lib/turtle-shell-power \
   /var/lib/turtle-shell-gpu /var/lib/huou07-wg-easy-status \
   /opt/turtle-shell /run/ts /run/huou07-dsh-link \
-  /usr/lib/turtle-shell /usr/local/libexec/ts
+  /usr/lib/turtle-shell /usr/local/libexec/ts /usr/local/libexec/ts-net
 sudo rm -f $OLD_UNITS
 sudo systemctl daemon-reload
 systemctl --user daemon-reload

@@ -131,7 +131,13 @@ PRIVATE_WG_PORTS = tuple(
     for item in PRIVATE_SERVICES if item["relay"]
 )
 PRIVATE_SERVICE_PORTS = tuple(item["wireguard_port"] for item in PRIVATE_SERVICES)
-DSH_URL_CANDIDATES = (Path("/run/ts/dsh-link-url"), Path("/run/huou07-dsh-link/url"))
+# The published DSH login link. A host upgraded from the namespaced layout keeps
+# working, but a fresh install never creates that name.
+DSH_URL_CANDIDATES = (
+    Path("/run/ts/dsh-link/url"),
+    Path("/run/ts/dsh-link-url"),
+    Path("/run/huou07-dsh-link/url"),
+)
 
 
 def _first_existing(paths: tuple[Path, ...]) -> Path:

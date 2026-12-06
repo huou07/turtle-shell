@@ -13,7 +13,10 @@ from urllib.parse import parse_qsl, urlsplit
 
 
 PORT = 3080
-URL_FILE = Path(os.environ.get("DSH_URL_FILE", "/run/huou07-dsh-link/url"))
+# DSH_URL_FILE names the handoff the dashboard reads. The default is the neutral
+# path; the namespaced one is still honoured only because an upgraded host may set
+# DSH_URL_FILE to it explicitly.
+URL_FILE = Path(os.environ.get("DSH_URL_FILE", "/run/ts/dsh-link/url"))
 TOKEN_URL = re.compile(r"^/\?token=[A-Za-z0-9_-]{32,128}$")
 DSH = Path.home() / ".local/bin/dsh"
 
