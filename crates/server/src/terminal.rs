@@ -438,8 +438,11 @@ async fn serve(mut socket: WebSocket) {
                                 }
                             }
                             "resize" => {
-                                let rows = value["rows"].as_u64().unwrap_or(0) as u16;
-                                let cols = value["cols"].as_u64().unwrap_or(0) as u16;
+                                // Clamp before narrowing: a browser that reports a
+                                // huge dimension must not truncate into a small one
+                                // and resize the pty to the wrong shape.
+                                let rows = dimension(&value["rows"]);
+                                let cols = dimension(&value["cols"]);
                                 let _ = in_tx.try_send(Out::Resize(rows, cols));
                             }
                             "close" => break,
@@ -462,6 +465,17 @@ async fn serve(mut socket: WebSocket) {
     let _ = in_tx.try_send(Out::Close);
     drop(pty);
     let _ = writer.send(Message::Close(None)).await;
+}
+
+/// A terminal dimension from a client message, clamped to the pty range.
+///
+/// `clamp` bound the value to `MAX_DIMENSION`, which is a `u16`, so the
+/// conversion cannot fail; `MIN_DIMENSION` is the value for anything smaller,
+/// including a message without the field.
+fn dimension(value: &Value) -> u16 {
+    u16::try_from(value.as_u64().unwrap_or(0).min(u64::from(MAX_DIMENSION)))
+        .unwrap_or(MAX_DIMENSION)
+        .max(MIN_DIMENSION)
 }
 
 fn set_window(master: &OwnedFd, rows: u16, cols: u16) {
@@ -560,6 +574,18 @@ mod tests {
             (-1, Some(libc::ECHILD)),
             "the closed terminal must be reaped, not left a zombie"
         );
+    }
+
+    /// A client that reports an absurd or missing size must not narrow into a
+    /// small dimension through `as u16`; it clamps into the supported range.
+    #[test]
+    fn client_dimensions_are_clamped_before_narrowing() {
+        assert_eq!(dimension(&json!(24)), 24);
+        assert_eq!(dimension(&json!(0)), MIN_DIMENSION);
+        assert_eq!(dimension(&json!(1)), MIN_DIMENSION);
+        assert_eq!(dimension(&json!(65536)), MAX_DIMENSION);
+        assert_eq!(dimension(&json!(1_000_000)), MAX_DIMENSION);
+        assert_eq!(dimension(&json!("80")), MIN_DIMENSION);
     }
 
     #[test]

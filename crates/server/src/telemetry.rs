@@ -1616,12 +1616,16 @@ fn private_services() -> Vec<Value> {
         .unwrap_or(Value::Null);
     v["services"].as_array().cloned().unwrap_or_default()
 }
+/// A relay port from the compiled service list, else `default`.
+///
+/// The list is a deployment file, but it is still data: a value outside the TCP
+/// range falls back to the declared default instead of truncating into a port
+/// nobody listed.
 fn port(id: &str, default: u16) -> u16 {
     private_services()
         .iter()
         .find(|s| s["id"] == id)
-        .and_then(|s| s["wireguard_port"].as_u64())
-        .map(|n| n as u16)
+        .and_then(|s| u16::try_from(s["wireguard_port"].as_u64()?).ok())
         .unwrap_or(default)
 }
 fn valid_url(v: &Value) -> Option<reqwest::Url> {
