@@ -56,6 +56,17 @@ the metric cards wrap four per row and stretch to fill it, and the detail area i
 a two-column stack (Machine beside Memory/Graphics/Drives) whose panels keep
 their own height instead of being stretched to the tallest one.
 
+The Machine panel lists its six facts in one column rather than two. Two columns
+halved every value to about 89 px on a 1440 px screen while the panel was as tall
+as Memory beside it, so the card was two thirds empty and five of the six values
+were ellipsized. One column fills the height the panel already reserves and every
+value reads whole. Between 820 and 1100 px the detail area is a single full-width
+column, so the card is at its widest there and two lists do fit; the CPU model, the
+one fact longer than half that width, wraps onto a second line instead of being
+clipped. Between 701 and 819 px there is no spare height, so that band keeps the
+two-list geometry it had and accepts the model's ellipsis rather than pushing the
+page past one screen.
+
 The Graphics panel is the narrowest column on the page, so its engine rows are
 built to fit whatever width is left. Each row is a grid of `minmax(0, 1.3fr)`
 name, `minmax(40px, 1fr)` bar and an `auto` percentage: no column has a fixed
