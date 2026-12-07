@@ -254,14 +254,28 @@ impl Drop for Pty {
     fn drop(&mut self) {
         // `status()` already reaped an exited child, and a signal to an already
         // reaped pid cannot hit a stranger: waitpid runs only here.
-        if self.status().is_none() {
-            // SAFETY: `status()` just reported the child is still running, so its
-            // pid has not been reaped and cannot have been recycled. Both signals
-            // are ignored by the kernel if the child exits between the calls.
-            unsafe {
-                libc::kill(self.pid, libc::SIGHUP);
-                libc::kill(self.pid, libc::SIGKILL);
+        if self.status().is_some() {
+            return;
+        }
+        // SAFETY: `status()` just reported the child is still running, so its pid
+        // has not been reaped and cannot have been recycled. Both signals are
+        // ignored by the kernel if the child exits between the calls.
+        unsafe {
+            libc::kill(self.pid, libc::SIGHUP);
+            libc::kill(self.pid, libc::SIGKILL);
+        }
+        // SIGKILL cannot be caught, so the child is on its way out; the wait only
+        // has to observe it. Reaping here keeps a closed terminal from leaving a
+        // zombie for the rest of the server's life, which the process panel would
+        // also count. `drop` runs on a runtime worker, so the bound is short: a
+        // killed shell is gone within microseconds and the loop exits at once,
+        // and a child stuck in uninterruptible I/O is abandoned after 250 ms.
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < deadline {
+            if self.status().is_some() {
+                return;
             }
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }
@@ -530,6 +544,24 @@ mod tests {
     /// its output comes back through the same descriptor. This exercises
     /// `openpty`, `setsid`/`TIOCSCTTY`, `TIOCSWINSZ` and the read loop without a
     /// browser.
+    /// Closing a live terminal must leave no zombie behind: the shell is
+    /// signalled *and* reaped, so the kernel answers ECHILD for its pid.
+    #[test]
+    fn dropping_a_live_pty_reaps_the_shell() {
+        let pty = Pty::spawn(24, 80).expect("pty spawn");
+        let pid = pty.pid;
+        drop(pty);
+        let mut status = 0;
+        // SAFETY: the pid was forked by this test and is no longer running.
+        let reaped = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        let error = std::io::Error::last_os_error().raw_os_error();
+        assert_eq!(
+            (reaped, error),
+            (-1, Some(libc::ECHILD)),
+            "the closed terminal must be reaped, not left a zombie"
+        );
+    }
+
     #[test]
     fn a_pty_runs_a_shell_and_round_trips_output() {
         use std::io::{Read, Write};

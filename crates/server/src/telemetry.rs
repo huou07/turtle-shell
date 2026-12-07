@@ -1194,15 +1194,21 @@ fn collect_processes(api: &Api) -> Value {
     let (total, _) = cpu_counters(&read("/proc/stat"));
     let ram = *memory().get("MemTotal").unwrap_or(&0);
     let cores = logical_cores().unwrap_or(1) as f64;
-    let mut sample = api.samples.lock().expect("lock poisoned");
-    let delta = sample.process_total.and_then(|(old, last)| {
-        let gap = at.duration_since(last).as_secs_f64();
-        if gap > 0. && gap <= 30. {
-            total.checked_sub(old).filter(|n| *n > 0)
-        } else {
-            None
-        }
-    });
+    // Read the previous sample and release the lock before walking /proc. The
+    // walk reads two files per process, and holding the mutex across it made
+    // every concurrent /api/metrics request wait for the whole sweep.
+    let (delta, previous) = {
+        let sample = api.samples.lock().unwrap_or_else(|e| e.into_inner());
+        let delta = sample.process_total.and_then(|(old, last)| {
+            let gap = at.duration_since(last).as_secs_f64();
+            if gap > 0. && gap <= 30. {
+                total.checked_sub(old).filter(|n| *n > 0)
+            } else {
+                None
+            }
+        });
+        (delta, sample.processes.clone())
+    };
     let mut current = HashMap::new();
     let mut processes = Vec::new();
     let mut owners = HashMap::new();
@@ -1218,8 +1224,7 @@ fn collect_processes(api: &Api) -> Value {
             continue;
         };
         current.insert(pid, (ticks, started));
-        let cpu = sample
-            .processes
+        let cpu = previous
             .get(&pid)
             .filter(|(_, s)| *s == started)
             .and_then(|(old, _)| {
@@ -1246,8 +1251,11 @@ fn collect_processes(api: &Api) -> Value {
         let name = read(proc.join("comm")).trim().to_string();
         processes.push(json!({"pid":pid,"name":if name.is_empty(){fallback}else{name},"owner":owner,"cpu_percent":cpu,"memory_bytes":rss,"memory_percent":percent(rss,ram,2)}));
     }
-    sample.processes = current;
-    sample.process_total = Some((total, at));
+    {
+        let mut sample = api.samples.lock().unwrap_or_else(|e| e.into_inner());
+        sample.processes = current;
+        sample.process_total = Some((total, at));
+    }
     processes.sort_by(|a, b| {
         b["cpu_percent"]
             .as_f64()
@@ -1751,6 +1759,24 @@ fn validate_apps(config: &Value) -> Result<Vec<Value>, ()> {
 fn registry_path() -> PathBuf {
     env_path_or("APPS_FILE", || crate::paths::state().join("apps.json"))
 }
+
+/// Read the application registry, treating an absent file as an empty registry.
+///
+/// A layout that has never registered an app carries no `apps.json`; reading
+/// that as zero applications is what lets the first add succeed. A file that
+/// exists but does not parse stays an error, so a damaged registry is never
+/// silently replaced by an empty one.
+fn read_registry() -> Value {
+    let path = registry_path();
+    match fs::symlink_metadata(&path) {
+        Ok(_) => read_json(&path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({"apps":[]}),
+        // An unreadable registry must not look like an empty one: `read_json`
+        // answers null and `validate_apps` rejects that, so the caller reports
+        // the registry as unavailable instead of silently starting over.
+        Err(_) => Value::Null,
+    }
+}
 fn health(url: &str, method: &str) -> String {
     let Some(client) = http_client(1000) else {
         return "unavailable".into();
@@ -1788,7 +1814,7 @@ fn health(url: &str, method: &str) -> String {
     }
 }
 fn collect_apps(api: &Api) -> Value {
-    let Ok(items) = validate_apps(&read_json(registry_path())) else {
+    let Ok(items) = validate_apps(&read_registry()) else {
         return json!({"available":false,"reason":"Application configuration is unavailable or invalid.","apps":[]});
     };
     // Resolving the unit is what lets the card offer start/stop/restart at all,
@@ -2472,8 +2498,7 @@ fn control_app_service(api: &Api, request: &Value) -> Result<Value, String> {
     if name.is_empty() {
         return Err("Choose an application".into());
     }
-    let items = validate_apps(&read_json(registry_path()))
-        .map_err(|_| "Application registry unavailable")?;
+    let items = validate_apps(&read_registry()).map_err(|_| "Application registry unavailable")?;
     let app = items
         .iter()
         .find(|i| folded(i["name"].as_str().unwrap_or("")) == folded(name))
@@ -2538,14 +2563,28 @@ fn save_apps(path: &Path, items: Vec<Value>) -> std::io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| std::io::Error::other("registry parent absent"))?;
-    let metadata = fs::symlink_metadata(path)?;
-    if fs::symlink_metadata(parent)?.file_type().is_symlink()
-        || !parent.is_dir()
-        || !metadata.is_file()
-        || metadata.file_type().is_symlink()
+    let directory = fs::symlink_metadata(parent)?;
+    if directory.file_type().is_symlink() || !directory.is_dir() {
+        return Err(std::io::Error::other("registry unavailable"));
+    }
+    // A first save creates the file; anything already there must be a regular
+    // file this function may replace by rename. The temp file inherits the
+    // directory's group when there is no earlier file to copy it from, because
+    // the dashboard account and the owner share it on both layouts.
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    if metadata
+        .as_ref()
+        .is_some_and(|m| m.file_type().is_symlink() || !m.is_file())
     {
         return Err(std::io::Error::other("registry unavailable"));
     }
+    let gid = metadata
+        .as_ref()
+        .map_or_else(|| directory.gid(), |m| m.gid());
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -2564,7 +2603,7 @@ fn save_apps(path: &Path, items: Vec<Value>) -> std::io::Result<()> {
         // SAFETY: `output` owns a live descriptor for the duration of the call
         // and both ids come from the kernel (`geteuid`, the parent's metadata).
         unsafe {
-            if libc::fchown(output.as_raw_fd(), libc::geteuid(), metadata.gid()) != 0 {
+            if libc::fchown(output.as_raw_fd(), libc::geteuid(), gid) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
         }
@@ -2579,7 +2618,7 @@ fn save_apps(path: &Path, items: Vec<Value>) -> std::io::Result<()> {
 }
 fn change_apps(change: &Value) -> Result<(), ()> {
     let path = registry_path();
-    let mut items = validate_apps(&read_json(&path))?;
+    let mut items = validate_apps(&read_registry())?;
     let name = change["name"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
@@ -2757,7 +2796,7 @@ fn icon_links(html: &str) -> Vec<String> {
     out
 }
 fn app_icon(name: &str) -> Option<(String, Vec<u8>)> {
-    let apps = validate_apps(&read_json(registry_path())).ok()?;
+    let apps = validate_apps(&read_registry()).ok()?;
     let app = apps
         .iter()
         .find(|i| folded(i["name"].as_str().unwrap_or("")) == folded(name))?;
@@ -2835,13 +2874,20 @@ async fn icon(State(api): State<Shared>, Query(query): Query<Vec<(String, String
         if name.chars().count() > 60 {
             return None;
         }
-        let mut icons = api.icons.lock().expect("lock poisoned");
-        if let Some((at, value)) = icons.get(&name) {
-            if at.elapsed() < Duration::from_secs(300) {
-                return value.clone();
+        // Look with the cache lock held, fetch without it: `app_icon` performs up
+        // to 500 ms of loopback HTTP, and holding the map across that would queue
+        // every other card's icon behind one slow app. A concurrent duplicate
+        // fetch costs one extra request and the later insert wins.
+        {
+            let icons = api.icons.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, value)) = icons.get(&name) {
+                if at.elapsed() < Duration::from_secs(300) {
+                    return value.clone();
+                }
             }
         }
         let value = app_icon(&name);
+        let mut icons = api.icons.lock().unwrap_or_else(|e| e.into_inner());
         if icons.len() >= 20 {
             if let Some(old) = icons
                 .iter()
@@ -3679,6 +3725,27 @@ mod tests {
             &origin.join("http://user@127.0.0.1:3000/icon").unwrap()
         ));
     }
+    /// A fresh layout has no registry file until the first app is registered,
+    /// so the first save must create it instead of failing with "invalid or
+    /// could not be saved". The created file keeps group access for the owner.
+    #[test]
+    fn first_registry_save_creates_the_file() {
+        let root = fixture();
+        let path = root.join("apps.json");
+        save_apps(&path, vec![json!({"name":"First"})]).unwrap();
+        assert_eq!(read_json(&path)["apps"][0]["name"], "First");
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o660
+        );
+        // An existing directory in the file's place is still refused.
+        let occupied = root.join("directory.json");
+        fs::create_dir(&occupied).unwrap();
+        assert!(save_apps(&occupied, vec![]).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn atomic_registry_save_rejects_symlinks() {
         let root = fixture();

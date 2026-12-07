@@ -263,6 +263,32 @@ fn peer(stream: &UnixStream) -> Result<u32> {
     }
     Ok(cred.uid)
 }
+/// Peer uids allowed to drive the control socket.
+///
+/// Root and the helper's own account are always allowed. In the packaged layout
+/// the helper runs as root while the dashboard runs as the dedicated service
+/// account, so that account's uid is the second caller; comparing against the
+/// helper's effective uid alone would reject the packaged dashboard and let
+/// every control call die without a reply. The sign-in owner is deliberately not
+/// in this list: only the account that serves the dashboard needs the socket.
+fn allowed_peers(running_as: u32, service: Option<u32>) -> Vec<u32> {
+    let mut allowed = vec![0, running_as];
+    if let Some(uid) = service {
+        allowed.push(uid);
+    }
+    allowed.sort_unstable();
+    allowed.dedup();
+    allowed
+}
+
+/// [`allowed_peers`] with the ids resolved from the account database.
+fn peers() -> Vec<u32> {
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    let running_as = unsafe { libc::geteuid() };
+    let service = crate::user_ids("turtle-shell").ok().map(|(uid, _)| uid);
+    allowed_peers(running_as, service)
+}
+
 fn reply(stream: &mut UnixStream, result: Result<Value>) {
     let value = match result {
         Ok(v) => json!({"ok":true,"data":v}),
@@ -270,15 +296,14 @@ fn reply(stream: &mut UnixStream, result: Result<Value>) {
     };
     let _ = writeln!(stream, "{}", value);
 }
-fn client(stream: UnixStream, lock: &Arc<Mutex<()>>) {
+fn client(stream: UnixStream, lock: &Arc<Mutex<()>>, allowed: &[u32]) {
     let _ = stream.set_read_timeout(Some(CONTROL_OPERATION_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CONTROL_OPERATION_TIMEOUT));
     let uid = match peer(&stream) {
         Ok(u) => u,
         Err(_) => return,
     };
-    // SAFETY: `geteuid` takes no arguments and cannot fail.
-    if uid != 0 && uid != unsafe { libc::geteuid() } {
+    if !allowed.contains(&uid) {
         return;
     }
     let mut input = BufReader::new(stream);
@@ -353,9 +378,27 @@ pub fn run() -> Result<()> {
     if std::env::var("TS_RELAYS").as_deref() != Ok("false") {
         std::thread::spawn(crate::relays::run);
     }
+    let allowed = Arc::new(peers());
     for s in listener.incoming().flatten() {
         let l = lock.clone();
-        crate::bounded_spawn(move || client(s, &l));
+        let allowed = allowed.clone();
+        crate::bounded_spawn(move || client(s, &l, &allowed));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The packaged helper runs as root and the dashboard as `turtle-shell`, so
+    /// the service account must be accepted even though it is not the helper's
+    /// own uid. Admitting every non-root uid is the bug this pins.
+    #[test]
+    fn allowed_peers_cover_root_the_helper_and_the_service_account() {
+        assert_eq!(allowed_peers(0, Some(995)), vec![0, 995]);
+        assert_eq!(allowed_peers(1000, Some(995)), vec![0, 995, 1000]);
+        assert_eq!(allowed_peers(0, None), vec![0]);
+        assert_eq!(allowed_peers(1000, Some(1000)), vec![0, 1000]);
+    }
 }
