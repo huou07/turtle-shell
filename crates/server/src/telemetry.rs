@@ -2372,14 +2372,20 @@ fn generator_dirs(user: bool) -> Vec<PathBuf> {
 /// much for a health poll every five seconds but far too little to matter once a
 /// minute, and unit files change only when the owner installs something.
 fn known_units(api: &Api) -> Arc<UnitScope> {
-    let mut guard = api.units.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, scope)) = guard.as_ref() {
-        if at.elapsed() < Duration::from_secs(60) {
-            return scope.clone();
+    // Look under the lock, scan without it: `UnitScope::read()` walks /proc and
+    // the unit directories, and holding the mutex across that made every card
+    // that needs a unit name wait for one scan. Two concurrent misses scan
+    // twice; the later result is the one kept.
+    {
+        let guard = api.units.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, scope)) = guard.as_ref() {
+            if at.elapsed() < Duration::from_secs(60) {
+                return scope.clone();
+            }
         }
     }
     let scope = Arc::new(UnitScope::read());
-    *guard = Some((Instant::now(), scope.clone()));
+    *api.units.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), scope.clone()));
     scope
 }
 
