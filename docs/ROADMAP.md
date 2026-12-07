@@ -31,6 +31,20 @@ match, which silently disabled the phone density rules beneath them — measured
 apply, and a `nth-child(n+7)` rule written for eight facts became dead code and was
 removed.
 
+The first attempt to publish this as v0.3.18 stopped at the package gate: the
+RustSec database had picked up two advisories against the pinned `serde_json`
+1.0.154 — RUSTSEC-2026-0649 (RawValue from a Map skips validation) and
+RUSTSEC-2026-0650 (Value from untrusted input can overflow the stack). Both are
+reachable here, since this server parses request bodies and helper replies as
+`Value`. 1.0.157 fixes both, so `Cargo.lock` moved to it; the v0.3.18 tag was left
+unpublished, because deleting a tag is blocked by the safety net, and the release
+went out as **v0.3.19** instead.
+
+Published as v0.3.19 and deployed to the host's user-level install at
+`~/.local/lib/turtle-shell/releases/20261207164413`. Both units restart onto it:
+the dashboard and `turtle-shell-helper.service`, the second deliberately, because
+it is a long-lived process that otherwise keeps the previous binary.
+
 ## Retire the two namespaced services, 2026-12-06 — implemented, applied
 
 The owner asked for the two names the previous slice left alone to be renamed and
