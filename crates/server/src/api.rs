@@ -410,10 +410,16 @@ async fn file_stream(v: &Value) -> Result<(Value, BufReader<UnixStream>), String
         .map_err(|_| "File request failed")?;
     let mut reader = BufReader::new(s);
     let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .await
-        .map_err(|_| "File metadata failed")?;
+    // The actor answers metadata before it streams bytes, so this wait is
+    // bounded like any other control reply: an actor that died mid-request
+    // would otherwise hold the handler open forever.
+    tokio::time::timeout(
+        crate::helper::CONTROL_OPERATION_TIMEOUT,
+        reader.read_line(&mut line),
+    )
+    .await
+    .map_err(|_| "File request timed out")?
+    .map_err(|_| "File metadata failed")?;
     let meta: Value = serde_json::from_str(&line).map_err(|_| "File unavailable")?;
     if meta["ok"] != true {
         return Err(meta["error"].as_str().unwrap_or("File unavailable").into());
@@ -589,8 +595,17 @@ async fn upload(
         }
     }
     let mut line = String::new();
-    if BufReader::new(s).read_line(&mut line).await.is_err() {
-        return fail(StatusCode::BAD_REQUEST, "Upload interrupted");
+    // Same bound as every other control reply: a helper that never answers must
+    // fail the request instead of pinning the handler.
+    if !matches!(
+        tokio::time::timeout(
+            crate::helper::CONTROL_OPERATION_TIMEOUT,
+            BufReader::new(s).read_line(&mut line),
+        )
+        .await,
+        Ok(Ok(_))
+    ) {
+        return fail(StatusCode::BAD_GATEWAY, "Upload interrupted");
     }
     let response: Value =
         serde_json::from_str(&line).unwrap_or(json!({"ok":false,"error":"Upload failed"}));
