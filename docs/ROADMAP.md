@@ -1306,6 +1306,37 @@ it. Measured live: cursor alternates `rgb(164, 206, 120)` ↔ transparent on the
 250 px selection block paints `rgb(63, 107, 44)`; the toolbar stays inside the
 shell at both 1440×900 and 390×844.
 
+## DSH reachability and the IME preedit, 2026-12-08 — implemented
+
+Owner report after the 0.3.20 install: the harness could no longer be opened
+through Turtle Shell, the VPN trusted path did not work, the Vietnamese typing
+tearing was back, and the DSH card had lost its start/stop/restart buttons.
+
+- **The buttons.** `scan_units()` walked `USER_UNIT_DIRS` for its user scope,
+  and that list holds only the distribution's unit directories — never
+  `$HOME/.config/systemd/user`, where every single-user unit lives. No unit
+  meant `unit: null` in `/api/apps`, and the card renders its buttons only when
+  a unit is known. The owner unit directory is now part of the search path the
+  port scan already used (`user_unit_dirs()`), so `dsh.service` and
+  `opencode-web.service` resolve again. Regression test:
+  `the_owner_unit_directory_is_scanned_for_units`.
+- **The trusted path.** DSH refuses any request whose `Origin` and `Host` do not
+  name the authority it was launched for, and the DSH tunnel port was a raw byte
+  pump, so the page loaded and every RPC answered 403. That port now goes
+  through `native_proxy::bridge`, which rewrites exactly those two headers,
+  keeps the browser's cookie, hands a bare landing request its published token,
+  and stops parsing once an upgrade handshake passes so the mux socket tunnels
+  as frames. A first version rewrote only the first request of a connection;
+  the browser reuses one keep-alive connection, so it still 403'd. Measured
+  through `10.8.0.1:3080`: shell 185 chars with no failed API call and the
+  `remote.mux` socket open, where before it was 171 chars with every POST 403.
+- **The typing.** Not `IUTF8`, which is still set and still verified live. xterm
+  paints the in-progress preedit into `.composition-view`, and that element
+  inherited the page font (Inter 14px) instead of the grid's (13px monospace),
+  so a Vietnamese preedit measured wider than the cells it covered and shifted
+  the moment it committed. The overlay now measures 7.83 px per character,
+  exactly one grid cell.
+
 ## Vietnamese line editing and continuous terminal scrolling, 2026-12-02 — implemented and released in v0.3.12
 
 Owner report: typing Vietnamese with a Telex-style IME tore the characters

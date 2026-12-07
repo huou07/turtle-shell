@@ -108,6 +108,16 @@ dependency on each of the owner's devices, not a meaningful security gain
 against anyone who cannot already read the tunnel. `TS_HTTPS` therefore stays
 unset, and the session cookie travels without `Secure`.
 
+One tunnel port is not a plain relay. DeepSeek Harness rejects any request whose
+`Origin` and `Host` do not name the authority it was launched for, and a browser
+dialling the tunnel sends the tunnel authority in both, so a raw byte pump left
+the page loaded and every API call answered 403. The DSH port therefore goes
+through a bridge that rewrites exactly those two headers to the backend's own
+loopback authority and forwards everything else — the browser's session cookie
+above all — untouched. It adds no credential on the way: the backend still
+authenticates every request from the cookie the browser itself minted, and the
+bridge authenticates nobody.
+
 The residual risk is explicit: a party that can read decrypted traffic inside
 the tunnel (a compromised VPN peer, or code running as the owner on the host)
 sees the owner password in clear text. That party is already inside the trust
