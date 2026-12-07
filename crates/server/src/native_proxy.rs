@@ -161,6 +161,16 @@ pub(crate) fn managed_serve(client: TcpStream, port: u16, handoff: bool) {
         );
         (id, state.generation, state.auth.clone().unwrap_or_default())
     };
+    // The handoff relay is the tunnel's front door to a service that only trusts
+    // its own loopback authority, and the browser arrives with the tunnel's
+    // address in `Host` and `Origin`. Presenting the backend's authority here is
+    // what lets that service answer the RPC bridge over the VPN at all: it
+    // compares `Origin` to `Host` and rejects both unless they name the
+    // authority it was launched for, and it signs the session cookie for that
+    // same authority. Every other relay forwards the client's own headers,
+    // because those backends bind the WebSocket or Basic auth to whatever the
+    // browser dialled.
+    let authority = handoff.then(|| format!("127.0.0.1:{port}"));
     serve_inner(
         client,
         port,
@@ -168,6 +178,7 @@ pub(crate) fn managed_serve(client: TcpStream, port: u16, handoff: bool) {
         if handoff { None } else { Some(&auth.1) },
         handoff,
         Some((id, generation)),
+        authority.as_deref(),
     );
     live()
         .lock()
@@ -189,7 +200,17 @@ struct Request {
     upgrade: bool,
     landing: bool,
 }
-fn rewrite(head: &[u8], expected: &str, replacement: Option<&str>) -> Result<Request, ()> {
+/// Rewrite a forwarded request. `authority` replaces the client's `Host` and
+/// `Origin` with the backend's own authority, which a backend that only trusts
+/// loopback needs: it compares `Origin` to `Host` and rejects both unless they
+/// name the authority it was launched for. The tunnel relay therefore presents
+/// the loopback authority, and the signed browser cookie follows it.
+fn rewrite(
+    head: &[u8],
+    expected: &str,
+    replacement: Option<&str>,
+    authority: Option<&str>,
+) -> Result<Request, ()> {
     if expected.is_empty() {
         return Err(());
     }
@@ -223,6 +244,7 @@ fn rewrite(head: &[u8], expected: &str, replacement: Option<&str>) -> Result<Req
         }
         let value = value.trim();
         match name.to_ascii_lowercase().as_str() {
+            "host" | "origin" if authority.is_some() => {}
             "authorization" => {
                 if auth.replace(value).is_some() {
                     return Err(());
@@ -273,6 +295,12 @@ fn rewrite(head: &[u8], expected: &str, replacement: Option<&str>) -> Result<Req
         || !auth.is_some_and(|a| equal(a.as_bytes(), expected.as_bytes()))
     {
         return Err(());
+    }
+    if let Some(authority) = authority {
+        // One authority for both headers, so the backend's own comparison is
+        // true by construction rather than by luck of what the browser sent.
+        output.push(format!("Host: {authority}"));
+        output.push(format!("Origin: http://{authority}"));
     }
     if let Some(value) = replacement {
         output.push(format!("Authorization: {value}"));
@@ -447,7 +475,7 @@ pub fn serve(
     replacement: Option<&str>,
     handoff: bool,
 ) {
-    serve_inner(client, port, expected, replacement, handoff, None);
+    serve_inner(client, port, expected, replacement, handoff, None, None);
 }
 fn serve_inner(
     mut client: TcpStream,
@@ -456,6 +484,7 @@ fn serve_inner(
     replacement: Option<&str>,
     handoff: bool,
     managed: Option<(u64, u64)>,
+    authority: Option<&str>,
 ) {
     let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = client.set_write_timeout(Some(Duration::from_secs(180)));
@@ -478,7 +507,7 @@ fn serve_inner(
             Ok(n) => bytes.extend_from_slice(&block[..n]),
         }
     };
-    let Ok(request) = rewrite(&bytes[..split], expected, replacement) else {
+    let Ok(request) = rewrite(&bytes[..split], expected, replacement, authority) else {
         // Module scripts use CORS mode; expose only same-origin auth challenges
         // so the browser can complete the Basic-auth retry through this bridge.
         let cors_origin = same_origin(&bytes[..split]);
@@ -621,7 +650,7 @@ mod tests {
     fn owner_authentication_is_replaced_not_forwarded() {
         let public = basic("owner", "synthetic-public").unwrap();
         let private = basic("backend", "synthetic-worker").unwrap();
-        let req=rewrite(format!("POST /message HTTP/1.1\r\nHost: local\r\nAuthorization: {public}\r\nCookie: ts_owner=fixture; native_session=ok\r\nContent-Length: 2").as_bytes(),&public,Some(&private)).unwrap();
+        let req=rewrite(format!("POST /message HTTP/1.1\r\nHost: local\r\nAuthorization: {public}\r\nCookie: ts_owner=fixture; native_session=ok\r\nContent-Length: 2").as_bytes(),&public,Some(&private),None).unwrap();
         let header = String::from_utf8(req.header).unwrap();
         assert!(header.contains(&private));
         assert!(!header.contains(&public));
@@ -631,8 +660,31 @@ mod tests {
         assert!(header.contains("Connection: close"));
     }
     #[test]
+    fn the_handoff_relay_presents_the_backend_its_own_authority() {
+        // A backend that only trusts loopback rejects every RPC whose `Origin`
+        // does not match its own authority, so the tunnel relay has to present
+        // that authority on the way in. The browser's own `Host`/`Origin` must
+        // not survive, and the rest of the header must pass through untouched.
+        let head = b"POST /api/settings/describe HTTP/1.1\r\nHost: 10.8.0.1:3080\r\nOrigin: http://10.8.0.1:3080\r\nAuthorization: Basic expected\r\nContent-Length: 2\r\nX-Trace: keep";
+        let rewritten = rewrite(head, "Basic expected", None, Some("127.0.0.1:3080")).unwrap();
+        let header = String::from_utf8(rewritten.header).unwrap();
+        assert_eq!(header.matches("Host: ").count(), 1);
+        assert_eq!(header.matches("Origin: ").count(), 1);
+        assert!(header.contains("Host: 127.0.0.1:3080\r\n"));
+        assert!(header.contains("Origin: http://127.0.0.1:3080\r\n"));
+        assert!(!header.contains("10.8.0.1"));
+        assert!(header.contains("X-Trace: keep"));
+        // A relay that forwards a WebSocket or Basic-auth backend keeps the
+        // client's headers: those backends trust the authority the browser used.
+        let forwarded = rewrite(head, "Basic expected", None, None).unwrap();
+        let header = String::from_utf8(forwarded.header).unwrap();
+        assert!(header.contains("Host: 10.8.0.1:3080\r\n"));
+        assert!(header.contains("Origin: http://10.8.0.1:3080\r\n"));
+    }
+
+    #[test]
     fn forgeries_and_ambiguous_framing_fail_closed() {
-        assert!(rewrite(b"GET / HTTP/1.1\r\nAuthorization:", "", None).is_err());
+        assert!(rewrite(b"GET / HTTP/1.1\r\nAuthorization:", "", None, None).is_err());
         for header in [
             "Authorization: Basic wrong",
             "Authorization: Basic expected\r\nAuthorization: Basic expected",
@@ -643,6 +695,7 @@ mod tests {
             assert!(rewrite(
                 format!("GET / HTTP/1.1\r\n{header}").as_bytes(),
                 "Basic expected",
+                None,
                 None
             )
             .is_err());
@@ -651,6 +704,7 @@ mod tests {
             b"GET /events HTTP/1.1\r\nAuthorization: Basic expected\r\nUpgrade: websocket",
             "Basic expected",
             Some("Basic backend"),
+            None,
         )
         .unwrap();
         assert!(ws.upgrade);
@@ -673,6 +727,68 @@ mod tests {
         }
         assert!(chunks(&vec![b'a'; 4096][..], &mut Vec::new()).is_err());
     }
+    #[test]
+    fn a_backend_that_only_trusts_loopback_answers_through_the_tunnel_bridge() {
+        // The failure this guards: the backend compares `Origin` to `Host` and
+        // answers 403 to everything when a tunnelled browser reaches it, because
+        // both headers name the tunnel address. Presenting the loopback
+        // authority on the way in is the fix, and this asserts it over a real
+        // socket pair rather than on the parsed request alone.
+        use std::net::TcpListener;
+        let backend = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = backend.local_addr().unwrap().port();
+        let proxy = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = proxy.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = backend.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut header = Vec::new();
+            let mut byte = [0; 1];
+            while !header.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                header.push(byte[0]);
+            }
+            let header = String::from_utf8(header).unwrap();
+            let trusted = header.contains(&format!("Host: 127.0.0.1:{port}\r\n"))
+                && header.contains(&format!("Origin: http://127.0.0.1:{port}\r\n"));
+            stream
+                .write_all(if trusted {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
+                } else {
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"
+                })
+                .unwrap();
+        });
+        let bridge = std::thread::spawn(move || {
+            let (stream, _) = proxy.accept().unwrap();
+            serve_inner(
+                stream,
+                port,
+                "Basic owner",
+                None,
+                false,
+                None,
+                Some(&format!("127.0.0.1:{port}")),
+            );
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        write!(
+            client,
+            "POST /api/settings/describe HTTP/1.1\r\nHost: 10.8.0.1:{port}\r\nOrigin: http://10.8.0.1:{port}\r\nAuthorization: Basic owner\r\nContent-Length: 2\r\n\r\n{{}}"
+        )
+        .unwrap();
+        let mut output = String::new();
+        client.read_to_string(&mut output).unwrap();
+        assert!(output.starts_with("HTTP/1.1 200 OK"), "{output}");
+        server.join().unwrap();
+        bridge.join().unwrap();
+    }
+
     #[test]
     fn real_tcp_bridge_preserves_http_streams_and_websocket_upgrade() {
         use std::net::TcpListener;
