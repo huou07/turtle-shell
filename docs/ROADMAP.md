@@ -5,6 +5,32 @@ ARCHITECTURE, source coverage in IMPLEMENTATION and dated evidence below.
 Vocabulary: planned, in progress, implemented, CI-verified, owner-accepted, blocked.
 A check or source artifact never implies owner acceptance.
 
+## Fill the Machine panel and stop clipping its values, 2026-12-07 — implemented, released
+
+The owner reported that the Machine card on Home was mostly empty and that its
+values were cut off. Both measured true at 1440 px: the card was as tall as Memory
+beside it while its content stopped two thirds of the way down, and five of the six
+values were ellipsized to about 89 px because two columns halved the available
+width.
+
+At desktop widths the list is now one column: it fills the height the panel already
+reserves and gives every value the full card width, so clipped values went from 5
+to 0 at 1920, 1600, 1440, 1366 and 1280 px. Between 820 and 1100 px the detail
+area collapses to one full-width column and the card is widest, so two lists fit
+there; the CPU model, the only fact longer than half that width, wraps rather than
+clipping. Between 701 and 819 px there is no spare height for that extra line, so
+the band keeps its previous geometry and the model's ellipsis instead of pushing
+the page past one screen.
+
+The investigation also found a defect that predates this slice: five orphan
+selector lines in the 700 px block, left behind when the shortcut row was removed
+in `defed242`. CSS joins a selector with no declaration block to the next one, so
+they formed a chain requiring five nested `#page-home` elements and could never
+match, which silently disabled the phone density rules beneath them — measured as
+`font-size: 12px` where the rule states `10px`. With the chain gone those rules
+apply, and a `nth-child(n+7)` rule written for eight facts became dead code and was
+removed.
+
 ## Retire the two namespaced services, 2026-12-06 — implemented, applied
 
 The owner asked for the two names the previous slice left alone to be renamed and
