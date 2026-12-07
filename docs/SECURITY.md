@@ -34,8 +34,13 @@ Guaranteed by the control plane:
   an accepted Origin (`crates/server/src/api.rs` `gate()`, `origin_ok()`).
 - Sessions are 32 random bytes, stored only as SHA-256, cookie `ts_owner` with
   `HttpOnly; SameSite=Strict; Path=/` and `Secure` when `TS_HTTPS=true`.
-- File downloads and previews use single-use, identity-bound tickets with a TTL;
-  the general owner credential is not placed in a URL.
+- File downloads and previews use identity-bound tickets with a 15-minute TTL,
+  bound to the live session and to the exact area, path and kind they were minted
+  for (`crates/server/src/api.rs` `ticket()`, `file_ticket()`). A ticket is
+  reusable within that window — the preview page needs the same link twice — so it
+  is a time-boxed grant, not single use. Terminal tickets are the single-use
+  kind: `terminal::redeem()` removes one on the WebSocket upgrade. The general
+  owner credential is never placed in a URL.
 - Path resolution is descriptor-relative with `O_NOFOLLOW` and rejects `..`
   (`crates/server/src/files.rs`).
 - The control socket is owner-only (`0600`) and the helper rejects peers that are
