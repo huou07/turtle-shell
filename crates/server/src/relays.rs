@@ -46,7 +46,9 @@ pub fn run() {
                     {
                         if address.parse::<std::net::Ipv4Addr>().is_ok() {
                             native_listener(address.to_string(), 14096, 4097, false);
-                            native_listener(address.to_string(), 3080, 3080, true);
+                            // Same bridge as the tunnel listener: this port faces
+                            // the LAN, and DSH fences on the authority either way.
+                            authority_listener(address.to_string(), 3080, 3080, true);
                         }
                     }
                 }

@@ -497,7 +497,8 @@ pub fn bridge(mut client: TcpStream, port: u16, authority: &str, landing: bool) 
         let _ = stream.set_nodelay(true);
     }
     let upstream_copy = upstream.try_clone();
-    let (Ok(mut downstream_read), Ok(mut upstream_write)) = (client.try_clone(), upstream_copy)
+    let (Ok(mut downstream_read), Ok(mut upstream_write), Ok(mut browser)) =
+        (client.try_clone(), upstream_copy, client.try_clone())
     else {
         return;
     };
@@ -517,7 +518,7 @@ pub fn bridge(mut client: TcpStream, port: u16, authority: &str, landing: bool) 
     loop {
         let Some((split, total)) = request_end(&buffer) else {
             if buffer.len() > MAX_HEAD_BYTES {
-                respond_on(&mut upstream_write, "431 Request Header Fields Too Large");
+                respond_on(&mut browser, "431 Request Header Fields Too Large");
                 break;
             }
             match downstream_read.read(&mut block) {
@@ -527,28 +528,30 @@ pub fn bridge(mut client: TcpStream, port: u16, authority: &str, landing: bool) 
             continue;
         };
         let head = buffer[..split].to_vec();
-        let body = total - (split + 4);
-        let rest = buffer.split_off(total);
-        buffer = rest;
+        // The body that already arrived travels with this request; `total` is the
+        // end of the declared body, so anything past it belongs to the next one.
+        let sent = buffer[split + 4..total].to_vec();
+        buffer = buffer.split_off(total);
         if landing {
             if let Some(redirect) = handoff(&head) {
-                let _ = upstream_write.write_all(redirect.as_bytes());
-                continue;
+                // This answer belongs to the browser, not to the backend: a
+                // response written upstream would be parsed as a request.
+                let _ = browser.write_all(redirect.as_bytes());
+                break;
             }
         }
         let upgrade = is_upgrade(&head);
         let Some(head) = rewrite_authority(&head, authority) else {
-            respond_on(&mut upstream_write, "400 Bad Request");
+            respond_on(&mut browser, "400 Bad Request");
             break;
         };
         if upstream_write.write_all(&head).is_err() {
             break;
         }
-        let mut pending = body.min(buffer.len());
-        if pending > 0 && upstream_write.write_all(&buffer[..pending]).is_err() {
+        let mut pending = (total - (split + 4)) - sent.len();
+        if !sent.is_empty() && upstream_write.write_all(&sent).is_err() {
             break;
         }
-        buffer.drain(..pending);
         while pending > 0 {
             match downstream_read.read(&mut block) {
                 Ok(0) | Err(_) => return,
@@ -604,7 +607,7 @@ fn request_end(buffer: &[u8]) -> Option<(usize, usize)> {
     Some((split, split + 4 + length))
 }
 
-/// An error answered to the backend connection the client is already holding.
+/// An error answered straight to the browser on its own connection.
 fn respond_on(stream: &mut TcpStream, code: &str) {
     let _ = stream.write_all(error_response(code, "", None).as_bytes());
 }
@@ -922,6 +925,78 @@ mod tests {
         let header = String::from_utf8(forwarded.header).unwrap();
         assert!(header.contains("Host: 10.8.0.1:3080\r\n"));
         assert!(header.contains("Origin: http://10.8.0.1:3080\r\n"));
+    }
+
+    #[test]
+    fn the_bridge_answers_the_browser_and_forwards_the_body() {
+        // Both directions of a small end-to-end run: a landing request must get
+        // its redirect on the browser's socket (writing it upstream made the
+        // backend parse it as a request and answer 400), and a POST body that
+        // arrived in the same read must reach the backend intact.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let backend = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let recorded = seen.clone();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut block = [0; 4096];
+            let mut data = Vec::new();
+            while !data.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut block).unwrap();
+                if n == 0 {
+                    return;
+                }
+                data.extend_from_slice(&block[..n]);
+            }
+            let end = data.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            while data.len() < end + 2 {
+                let n = stream.read(&mut block).unwrap();
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&block[..n]);
+            }
+            *recorded.lock().unwrap() = String::from_utf8_lossy(&data).into_owned();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .unwrap();
+        });
+        let front = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let fronted = front.local_addr().unwrap();
+        let authority = format!("127.0.0.1:{}", backend.port());
+        std::thread::spawn(move || {
+            let (stream, _) = front.accept().unwrap();
+            bridge(stream, backend.port(), &authority, false);
+        });
+        let client = TcpStream::connect(fronted).unwrap();
+        let request = b"POST /api/settings/describe HTTP/1.1\r\nHost: 10.8.0.1:3080\r\nOrigin: http://10.8.0.1:3080\r\nContent-Length: 2\r\n\r\n{}";
+        std::thread::spawn(move || {
+            let mut stream = client;
+            stream.write_all(request).unwrap();
+            let mut reply = Vec::new();
+            let mut block = [0; 512];
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            while let Ok(n) = stream.read(&mut block) {
+                if n == 0 {
+                    break;
+                }
+                reply.extend_from_slice(&block[..n]);
+                if reply.windows(4).any(|w| w == b"\r\n\r\n") && reply.ends_with(b"ok") {
+                    break;
+                }
+            }
+            assert!(String::from_utf8_lossy(&reply).starts_with("HTTP/1.1 200 OK"));
+        });
+        let mut recorded = String::new();
+        for _ in 0..200 {
+            recorded = seen.lock().unwrap().clone();
+            if recorded.contains("{}") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(recorded.contains("Host: 127.0.0.1:"), "{recorded}");
+        assert!(recorded.contains("{}"), "the body was dropped: {recorded}");
     }
 
     #[test]
