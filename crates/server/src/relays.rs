@@ -67,6 +67,17 @@ pub fn run() {
             native_listener("10.8.0.1".into(), port, 4097, false);
             continue;
         }
+        if service["id"] == "dsh" {
+            // DSH compares `Origin` to `Host` and refuses both unless they name
+            // the authority it was launched for, so a raw byte pump leaves the
+            // page loaded and every RPC refused. The bridge presents the
+            // loopback authority and forwards the browser's cookie untouched.
+            // The landing hand-off stays on: a browser opening the bare tunnel
+            // address has no token and no cookie, and forwarding that request
+            // would only return the backend's own 401.
+            authority_listener("10.8.0.1".into(), port, backend, true);
+            continue;
+        }
         std::thread::spawn(move || loop {
             // Bind the tunnel ADDRESS, not the interface device. The kernel
             // pins SO_BINDTODEVICE to the interface index, and wg-easy
@@ -128,6 +139,23 @@ fn relayed(service: &serde_json::Value) -> bool {
 /// one written down.
 fn port_field(service: &serde_json::Value, key: &str) -> Option<u16> {
     u16::try_from(service[key].as_u64()?).ok()
+}
+
+/// A tunnel listener whose bridge presents the backend its own loopback
+/// authority, so a backend that fences on `Host`/`Origin` still answers.
+fn authority_listener(address: String, port: u16, backend: u16, handoff: bool) {
+    std::thread::spawn(move || loop {
+        if let Ok(listener) = TcpListener::bind((address.as_str(), port)) {
+            let authority = format!("127.0.0.1:{backend}");
+            for stream in listener.incoming().flatten() {
+                let authority = authority.clone();
+                crate::bounded_spawn(move || {
+                    crate::native_proxy::bridge(stream, backend, &authority, handoff)
+                });
+            }
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    });
 }
 
 fn native_listener(address: String, port: u16, backend: u16, handoff: bool) {

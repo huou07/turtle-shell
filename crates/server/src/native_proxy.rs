@@ -467,6 +467,248 @@ fn error_response(code: &str, extra: &str, cors_origin: Option<&str>) -> String 
 fn respond(client: &mut TcpStream, code: &str, extra: &str, cors_origin: Option<&str>) {
     let _ = client.write_all(error_response(code, extra, cors_origin).as_bytes());
 }
+/// Forward a tunnelled request to a backend that only trusts its own loopback
+/// authority, presenting that authority in `Host` and `Origin` while leaving
+/// every other header — the browser's own session cookie above all — as the
+/// client sent it.
+///
+/// A backend that compares `Origin` to `Host` and refuses anything that does not
+/// name the authority it was launched for cannot be reached through a tunnel
+/// with a raw byte pump: the browser dials the tunnel address, so both headers
+/// carry it and every request is refused. Rewriting those two headers is the
+/// whole bridge; no credential is added, because this path never had one.
+/// The largest header block the bridge will hold before refusing the request.
+const MAX_HEAD_BYTES: usize = 16384;
+/// The largest request body the bridge will stream, matching the proxy ceiling.
+const MAX_BODY_BYTES: usize = 512 * 1024 * 1024;
+
+pub fn bridge(mut client: TcpStream, port: u16, authority: &str, landing: bool) {
+    let _ = client.set_read_timeout(Some(Duration::from_secs(180)));
+    let _ = client.set_write_timeout(Some(Duration::from_secs(180)));
+    let Ok(upstream) =
+        TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(5))
+    else {
+        respond(&mut client, "503 Service Unavailable", "", None);
+        return;
+    };
+    for stream in [&client, &upstream] {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(180)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(180)));
+        let _ = stream.set_nodelay(true);
+    }
+    let upstream_copy = upstream.try_clone();
+    let (Ok(mut downstream_read), Ok(mut upstream_write)) = (client.try_clone(), upstream_copy)
+    else {
+        return;
+    };
+    // Responses stream back untouched on their own thread, so a long-poll or a
+    // server push never waits behind the next request's header parse.
+    let mut sink = upstream;
+    let pump = std::thread::spawn(move || {
+        let _ = io::copy(&mut sink, &mut client);
+        let _ = client.shutdown(Shutdown::Write);
+    });
+    // Requests are rewritten one at a time for the life of the connection. A
+    // browser reuses one keep-alive connection for many API calls, so rewriting
+    // only the first request on it would hand the backend the tunnel authority
+    // again for every later call and earn a 403 each time.
+    let mut buffer = Vec::new();
+    let mut block = [0; 8192];
+    loop {
+        let Some((split, total)) = request_end(&buffer) else {
+            if buffer.len() > MAX_HEAD_BYTES {
+                respond_on(&mut upstream_write, "431 Request Header Fields Too Large");
+                break;
+            }
+            match downstream_read.read(&mut block) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buffer.extend_from_slice(&block[..n]),
+            }
+            continue;
+        };
+        let head = buffer[..split].to_vec();
+        let body = total - (split + 4);
+        let rest = buffer.split_off(total);
+        buffer = rest;
+        if landing {
+            if let Some(redirect) = handoff(&head) {
+                let _ = upstream_write.write_all(redirect.as_bytes());
+                continue;
+            }
+        }
+        let upgrade = is_upgrade(&head);
+        let Some(head) = rewrite_authority(&head, authority) else {
+            respond_on(&mut upstream_write, "400 Bad Request");
+            break;
+        };
+        if upstream_write.write_all(&head).is_err() {
+            break;
+        }
+        let mut pending = body.min(buffer.len());
+        if pending > 0 && upstream_write.write_all(&buffer[..pending]).is_err() {
+            break;
+        }
+        buffer.drain(..pending);
+        while pending > 0 {
+            match downstream_read.read(&mut block) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    pending = pending.saturating_sub(n);
+                    if upstream_write.write_all(&block[..n]).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+        if upgrade {
+            // Past the upgrade handshake the bytes are protocol frames, not
+            // requests: parse no further and let the tunnel run.
+            let _ = io::copy(&mut downstream_read, &mut upstream_write);
+            let _ = upstream_write.shutdown(Shutdown::Write);
+            break;
+        }
+        buffer.fill(0);
+    }
+    let _ = upstream_write.shutdown(Shutdown::Write);
+    let _ = pump.join();
+}
+
+/// True when the request asks to leave HTTP behind — a websocket or any other
+/// upgrade. After such a handshake the connection carries frames, so the bridge
+/// must stop looking for request boundaries.
+fn is_upgrade(head: &[u8]) -> bool {
+    std::str::from_utf8(head).is_ok_and(|text| {
+        text.split("\r\n").skip(1).any(|line| {
+            line.split_once(':').is_some_and(|(name, value)| {
+                name.eq_ignore_ascii_case("upgrade") && !value.trim().is_empty()
+            })
+        })
+    })
+}
+
+/// Offset of the blank line ending the header block, and the offset just past
+/// the body the request declares, or `None` while more bytes are needed.
+fn request_end(buffer: &[u8]) -> Option<(usize, usize)> {
+    let split = buffer.windows(4).position(|b| b == b"\r\n\r\n")?;
+    let text = std::str::from_utf8(&buffer[..split]).ok()?;
+    let mut length = 0usize;
+    for line in text.split("\r\n").skip(1) {
+        let (name, value) = line.split_once(':')?;
+        if name.eq_ignore_ascii_case("content-length") {
+            length = value.trim().parse::<usize>().ok()?;
+            if length > MAX_BODY_BYTES {
+                return None;
+            }
+        }
+    }
+    Some((split, split + 4 + length))
+}
+
+/// An error answered to the backend connection the client is already holding.
+fn respond_on(stream: &mut TcpStream, code: &str) {
+    let _ = stream.write_all(error_response(code, "", None).as_bytes());
+}
+
+/// The redirect that receives a bare `GET /` on the tunnel, or `None` when the
+/// request already carries a session and must be forwarded instead.
+fn handoff(head: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(head).ok()?;
+    let mut lines = text.split("\r\n");
+    let first = lines.next()?;
+    let parts: Vec<_> = first.split_whitespace().collect();
+    if parts.len() != 3 || parts[0] != "GET" || parts[1] != "/" || parts[2] != "HTTP/1.1" {
+        return None;
+    }
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let (name, value) = line.split_once(':')?;
+        if name.eq_ignore_ascii_case("cookie") && !value.trim().is_empty() {
+            return None;
+        }
+        if name.eq_ignore_ascii_case("authorization") && !value.trim().is_empty() {
+            return None;
+        }
+    }
+    let token = std::fs::read_to_string(crate::paths::dsh_url_file()).unwrap_or_default();
+    let token = token.trim();
+    token
+        .strip_prefix("/?token=")
+        .filter(|s| {
+            (32..=128).contains(&s.len())
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        })
+        .map(|_| {
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: {token}\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+        })
+        .or_else(|| {
+            Some(
+                "HTTP/1.1 503 Service Unavailable\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+            )
+        })
+}
+
+/// `head` with `Host` and `Origin` replaced by `authority`, and nothing else
+/// touched. A header block that is not one request line plus `name: value`
+/// lines is refused rather than forwarded half-rewritten.
+fn rewrite_authority(head: &[u8], authority: &str) -> Option<Vec<u8>> {
+    if authority.is_empty() {
+        return None;
+    }
+    let text = std::str::from_utf8(head).ok()?;
+    let mut lines = text.split("\r\n");
+    let first = lines.next()?;
+    let parts: Vec<_> = first.split_whitespace().collect();
+    if parts.len() != 3
+        || !parts[1].starts_with('/')
+        || parts[1].starts_with("//")
+        || parts[2] != "HTTP/1.1"
+    {
+        return None;
+    }
+    let mut replaced = (false, false);
+    let mut output = Vec::with_capacity(head.len() + 64);
+    output.extend_from_slice(first.as_bytes());
+    output.extend_from_slice(b"\r\n");
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with([' ', '\t']) || line.bytes().any(|b| b < 32 && b != b'\t') {
+            return None;
+        }
+        let (name, _value) = line.split_once(':')?;
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return None;
+        }
+        match name.to_ascii_lowercase().as_str() {
+            "host" => {
+                if replaced.0 {
+                    return None;
+                }
+                replaced.0 = true;
+                output.extend_from_slice(format!("Host: {authority}\r\n").as_bytes());
+            }
+            "origin" => {
+                if replaced.1 {
+                    return None;
+                }
+                replaced.1 = true;
+                output.extend_from_slice(format!("Origin: http://{authority}\r\n").as_bytes());
+            }
+            _ => {
+                output.extend_from_slice(line.as_bytes());
+                output.extend_from_slice(b"\r\n");
+            }
+        }
+    }
+    output.extend_from_slice(b"\r\n");
+    Some(output)
+}
 #[cfg(test)]
 pub fn serve(
     client: TcpStream,
@@ -680,6 +922,50 @@ mod tests {
         let header = String::from_utf8(forwarded.header).unwrap();
         assert!(header.contains("Host: 10.8.0.1:3080\r\n"));
         assert!(header.contains("Origin: http://10.8.0.1:3080\r\n"));
+    }
+
+    #[test]
+    fn the_bridge_presents_the_backend_its_own_authority() {
+        // A backend that compares `Origin` to `Host` answers 403 to everything
+        // when a tunnelled browser reaches it, because both headers name the
+        // tunnel. Rewriting exactly those two headers, and nothing else, is the
+        // whole fix: the browser's own session cookie has to survive untouched,
+        // because that cookie is what authenticates the request.
+        let head = b"POST /api/settings/describe HTTP/1.1\r\nHost: 10.8.0.1:3080\r\nOrigin: http://10.8.0.1:3080\r\nCookie: dsh-auth-fixture=keep\r\nContent-Length: 2";
+        let rewritten = rewrite_authority(head, "127.0.0.1:3080").unwrap();
+        let header = String::from_utf8(rewritten).unwrap();
+        assert_eq!(header.matches("Host: ").count(), 1);
+        assert_eq!(header.matches("Origin: ").count(), 1);
+        assert!(header.contains("Host: 127.0.0.1:3080\r\n"));
+        assert!(header.contains("Origin: http://127.0.0.1:3080\r\n"));
+        assert!(header.contains("Cookie: dsh-auth-fixture=keep"));
+        assert!(!header.contains("10.8.0.1"));
+        assert!(header.ends_with("\r\n\r\n"));
+        for forged in [
+            &b"POST /api HTTP/1.1\r\nHost: a\r\nHost: b\r\n"[..],
+            &b"POST /api HTTP/1.1\r\nHost: a\r\nOrigin: http://a\r\nOrigin: http://b\r\n"[..],
+            &b"POST /api HTTP/1.1\r\n Host: folded\r\n"[..],
+            &b"POST //api HTTP/1.1\r\nHost: a\r\n"[..],
+            &b"POST /api HTTP/1.0\r\nHost: a\r\n"[..],
+        ] {
+            assert!(rewrite_authority(forged, "127.0.0.1:3080").is_none());
+        }
+        assert!(rewrite_authority(head, "").is_none());
+    }
+
+    #[test]
+    fn a_bare_landing_request_is_redirected_to_the_published_token() {
+        // A browser opening the tunnel address has no token and no cookie, so the
+        // backend could only answer its own 401. Handing off to the published
+        // link is what makes the app card openable at all.
+        assert!(handoff(b"GET / HTTP/1.1\r\nHost: 10.8.0.1:3080\r\n").is_some());
+        for carried in [
+            &b"GET / HTTP/1.1\r\nHost: 10.8.0.1:3080\r\nCookie: dsh-auth-x=y\r\n"[..],
+            &b"GET /?token=abc HTTP/1.1\r\nHost: 10.8.0.1:3080\r\n"[..],
+            &b"POST / HTTP/1.1\r\nHost: 10.8.0.1:3080\r\n"[..],
+        ] {
+            assert!(handoff(carried).is_none());
+        }
     }
 
     #[test]
