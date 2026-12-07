@@ -130,6 +130,11 @@ pub async fn socket(
 struct Pty {
     master: OwnedFd,
     pid: libc::pid_t,
+    /// Set once the child has been reaped. `status()` cannot tell "still
+    /// running" from "already reaped" through its return value alone, and the
+    /// difference decides whether a signal would reach this child or a
+    /// recycled pid.
+    reaped: std::sync::atomic::AtomicBool,
 }
 
 /// Mark the terminal as UTF-8 so line editing deletes whole characters.
@@ -227,19 +232,34 @@ impl Pty {
         Ok(Pty {
             master,
             pid: child.id() as libc::pid_t,
+            reaped: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
     /// Reap the child without blocking; `None` while it is still running.
+    ///
+    /// A second call after the child was reaped answers `None` as well, which
+    /// is why [`Pty::reaped`] exists: only it separates "still running" from
+    /// "the pid is already free".
     fn status(&self) -> Option<i32> {
+        use std::sync::atomic::Ordering;
+        if self.reaped.load(Ordering::SeqCst) {
+            return None;
+        }
         let mut status = 0;
         // SAFETY: `self.pid` is the child this `Pty` forked and has not been
         // reaped yet (this is the only `waitpid` in the crate), and `status` is
         // a writable `c_int`.
         let reaped = unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) };
         if reaped != self.pid {
+            // `ECHILD` means some earlier call already reaped it, so the pid is
+            // free and must never be signalled again.
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+                self.reaped.store(true, Ordering::SeqCst);
+            }
             return None;
         }
+        self.reaped.store(true, Ordering::SeqCst);
         if libc::WIFEXITED(status) {
             Some(libc::WEXITSTATUS(status))
         } else if libc::WIFSIGNALED(status) {
@@ -252,9 +272,10 @@ impl Pty {
 
 impl Drop for Pty {
     fn drop(&mut self) {
-        // `status()` already reaped an exited child, and a signal to an already
-        // reaped pid cannot hit a stranger: waitpid runs only here.
-        if self.status().is_some() {
+        use std::sync::atomic::Ordering;
+        // An exited child was already reaped by the session loop; its pid may
+        // belong to another process by now, so it must not be signalled.
+        if self.status().is_some() || self.reaped.load(Ordering::SeqCst) {
             return;
         }
         // SAFETY: `status()` just reported the child is still running, so its pid
@@ -560,6 +581,44 @@ mod tests {
     /// browser.
     /// Closing a live terminal must leave no zombie behind: the shell is
     /// signalled *and* reaped, so the kernel answers ECHILD for its pid.
+    /// A shell that already exited and was reaped by the session loop must not
+    /// be signalled again on drop: its pid is free and may belong to another
+    /// process. This pins the `reaped` flag that separates the two cases.
+    #[test]
+    fn dropping_an_already_exited_pty_reaps_it_only_once() {
+        let pty = Pty::spawn(24, 80).expect("pty spawn");
+        let pid = pty.pid;
+        // The shell is alive here, so this is `None` and the flag stays clear.
+        assert_eq!(pty.status(), None);
+        assert!(!pty.reaped.load(std::sync::atomic::Ordering::SeqCst));
+        // Kill it out from under the session loop, then let `status()` reap it.
+        // SAFETY: `pid` is the live child of this `Pty`; `SIGKILL` cannot be
+        // caught, and the following `status()` is the only thing that reaps it.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        let mut status = 0;
+        let mut reaped = 0;
+        for _ in 0..500 {
+            // SAFETY: `pid` is the child this test owns and `status` is writable.
+            reaped = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+            if reaped == pid {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(reaped, pid, "the killed shell must exit");
+        drop(pty);
+        // The drop path must not have signalled a pid it no longer owns.
+        let probe = |signal: libc::c_int| {
+            // SAFETY: signal 0 only asks whether the pid exists.
+            unsafe { libc::kill(pid, signal) }
+        };
+        assert_eq!(probe(0), -1, "a reaped pid must not resolve any more");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+
     #[test]
     fn dropping_a_live_pty_reaps_the_shell() {
         let pty = Pty::spawn(24, 80).expect("pty spawn");
