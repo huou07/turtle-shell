@@ -19,7 +19,7 @@
 // replaced has to drop files the previous one cached under the old name — the
 // terminal script in particular, which is cached on first use and never part of
 // the precache list.
-const CACHE = 'ts-shell-v6';
+const CACHE = 'ts-shell-v7';
 const SHELL_URL = '/';
 const SHELL = [
   '/',
