@@ -54,17 +54,17 @@ pub fn run() {
         }
     }
     for service in value["services"].as_array().into_iter().flatten() {
-        let Some(port) = service["wireguard_port"].as_u64() else {
+        let Some(port) = port_field(service, "wireguard_port") else {
             continue;
         };
-        let Some(backend) = service["backend_port"].as_u64() else {
+        let Some(backend) = port_field(service, "backend_port") else {
             continue;
         };
         if !relayed(service) {
             continue;
         }
         if service["id"] == "opencode-web" {
-            native_listener("10.8.0.1".into(), port as u16, 4097, false);
+            native_listener("10.8.0.1".into(), port, 4097, false);
             continue;
         }
         std::thread::spawn(move || loop {
@@ -75,7 +75,7 @@ pub fn run() {
             // packets are then dropped with no log line. 10.8.0.1 only ever
             // exists on wg0, so an address bind is already tunnel-only and
             // survives the interface being recreated.
-            match TcpListener::bind(("10.8.0.1", port as u16)) {
+            match TcpListener::bind(("10.8.0.1", port)) {
                 Ok(listener) => {
                     for client in listener.incoming().flatten() {
                         crate::bounded_spawn(move || {
@@ -120,6 +120,16 @@ fn relayed(service: &serde_json::Value) -> bool {
     service["relay"].as_bool() != Some(false)
 }
 
+/// A TCP port from the service list, or `None` when the field is absent or is
+/// not a port number.
+///
+/// The list can be an owner-edited file, so an out-of-range value must be
+/// skipped: truncating it with `as u16` would relay a different port than the
+/// one written down.
+fn port_field(service: &serde_json::Value, key: &str) -> Option<u16> {
+    u16::try_from(service[key].as_u64()?).ok()
+}
+
 fn native_listener(address: String, port: u16, backend: u16, handoff: bool) {
     std::thread::spawn(move || loop {
         if let Ok(listener) = TcpListener::bind((address.as_str(), port)) {
@@ -136,6 +146,41 @@ fn native_listener(address: String, port: u16, backend: u16, handoff: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A port that does not fit a TCP port number is skipped, not truncated
+    /// into a different port that would then be relayed.
+    #[test]
+    fn a_port_outside_the_tcp_range_is_skipped() {
+        let service = |port: serde_json::Value| serde_json::json!({ "wireguard_port": port });
+        assert_eq!(
+            port_field(&service(serde_json::json!(51821)), "wireguard_port"),
+            Some(51821)
+        );
+        assert_eq!(
+            port_field(&service(serde_json::json!(65535)), "wireguard_port"),
+            Some(65535)
+        );
+        assert_eq!(
+            port_field(&service(serde_json::json!(65536)), "wireguard_port"),
+            None
+        );
+        assert_eq!(
+            port_field(&service(serde_json::json!(70000)), "wireguard_port"),
+            None
+        );
+        assert_eq!(
+            port_field(&service(serde_json::json!(-1)), "wireguard_port"),
+            None
+        );
+        assert_eq!(
+            port_field(&service(serde_json::json!("51821")), "wireguard_port"),
+            None
+        );
+        assert_eq!(
+            port_field(&service(serde_json::Value::Null), "backend_port"),
+            None
+        );
+    }
 
     #[test]
     fn only_explicit_false_disables_a_relay() {
