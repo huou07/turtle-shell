@@ -28,9 +28,10 @@ die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
 [[ $(id -u) -ne 0 ]] || die "run as the owner account (huou07), not root"
 [[ -x $BIN ]] || die "missing release binary: $BIN"
-sudo -v || die "this cutover needs sudo; enter the owner's password to continue"
+# Honour a NOPASSWD sudoers rule instead of prompting: `sudo -v` asks for a
+# password even when the owner is already authorized, which fails without a tty.
+sudo -n true 2>/dev/null || sudo -v || die "this cutover needs sudo; enter the owner's password to continue"
 command -v systemctl >/dev/null || die "systemctl missing"
-sudo true 2>/dev/null || die "passwordless sudo is required for the cutover"
 
 log "Backing up the packaged layout to $BACKUP"
 mkdir -p "$BACKUP" "$STATE"
@@ -51,14 +52,14 @@ log "Installing release $STAMP"
 mkdir -p "$RELEASE/bin" "$RELEASE/web/static" "$RELEASE/deploy" "$RELEASE/libexec"
 install -m 755 "$BIN" "$RELEASE/bin/ts-server"
 cp -a "$REPO/web/static/." "$RELEASE/web/static/"
-if [[ -f $REPO/deploy/gitleaks.toml ]]; then
-  install -m 644 "$REPO/deploy/gitleaks.toml" "$RELEASE/deploy/gitleaks.toml"
-else
-  sudo cat /opt/turtle-shell/current/deploy/gitleaks.toml >"$RELEASE/deploy/gitleaks.toml"
-fi
-LAUNCHER=/usr/local/libexec/ts/dsh-dashboard-launcher.py
-if sudo test -f "$LAUNCHER"; then
-  sudo cat "$LAUNCHER" >"$RELEASE/libexec/dsh-dashboard-launcher.py"
+# The launcher ships from the checkout. Copying whichever copy happens to be on
+# the host already installed a stale variant once, so prefer the reviewed source
+# and fall back to the host copies only for a checkout that does not carry it.
+LAUNCHER=$REPO/deploy/dsh-dashboard-launcher.py
+if [[ -f $LAUNCHER ]]; then
+  install -m 755 "$LAUNCHER" "$RELEASE/libexec/dsh-dashboard-launcher.py"
+elif sudo test -f /usr/local/libexec/ts/dsh-dashboard-launcher.py; then
+  sudo cat /usr/local/libexec/ts/dsh-dashboard-launcher.py >"$RELEASE/libexec/dsh-dashboard-launcher.py"
 elif [[ -f $HOME_DIR/.local/share/turtle-shell/dsh-dashboard-launcher.py ]]; then
   cp "$HOME_DIR/.local/share/turtle-shell/dsh-dashboard-launcher.py" "$RELEASE/libexec/dsh-dashboard-launcher.py"
 else
@@ -97,7 +98,6 @@ TS_CONTROL_DIR=$STATE/control
 TS_PRIVATE_SERVICES=$CONFIG/private-services.json
 TS_DSH_LAUNCHER=$INSTALL/current/libexec/dsh-dashboard-launcher.py
 DSH_URL_FILE=$STATE/run/dsh-url
-TS_SCANNER_CONFIG=$INSTALL/current/deploy/gitleaks.toml
 POWER_FILE=/var/lib/turtle-shell-power/sample.json
 GPU_FILE=/var/lib/turtle-shell-gpu/sample.json
 WG_STATUS_FILE=/var/lib/huou07-wg-easy-status/status.json

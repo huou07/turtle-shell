@@ -1982,6 +1982,9 @@ const SYSTEM_UNIT_DIRS: [&str; 4] = [
 ];
 
 /// Directories the owner's manager reads unit files from, most specific first.
+///
+/// The owner's own `~/.config/systemd/user` is not a constant because it depends
+/// on `$HOME`; `user_unit_dirs()` puts it in front of these.
 const USER_UNIT_DIRS: [&str; 4] = [
     "/etc/systemd/user",
     "/run/systemd/user",
@@ -1989,11 +1992,14 @@ const USER_UNIT_DIRS: [&str; 4] = [
     "/usr/lib/systemd/user",
 ];
 
-/// Unit directories for this host: the owner's manager first, then the system's.
+/// The owner's manager search path: `$HOME`-relative entries first, then the
+/// fixed ones.
 ///
-/// `XDG_CONFIG_HOME` and `$HOME` are read because an owner unit usually lives in
-/// `~/.config/systemd/user`; the rest is systemd's fixed search path.
-fn unit_dirs() -> Vec<PathBuf> {
+/// Every reader of unit files has to use this, not the constants alone. A unit
+/// the owner installed for one account lives in `~/.config/systemd/user`, so a
+/// scan built from the constants reports that unit as unknown and the app card
+/// loses its start/stop/restart controls even though the unit exists.
+fn user_unit_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
         dirs.push(PathBuf::from(config).join("systemd/user"));
@@ -2004,6 +2010,15 @@ fn unit_dirs() -> Vec<PathBuf> {
         dirs.push(home.join(".local/share/systemd/user"));
     }
     dirs.extend(USER_UNIT_DIRS.iter().map(PathBuf::from));
+    dirs
+}
+
+/// Unit directories for this host: the owner's manager first, then the system's.
+///
+/// `XDG_CONFIG_HOME` and `$HOME` are read because an owner unit usually lives in
+/// `~/.config/systemd/user`; the rest is systemd's fixed search path.
+fn unit_dirs() -> Vec<PathBuf> {
+    let mut dirs = user_unit_dirs();
     dirs.extend(SYSTEM_UNIT_DIRS.iter().map(PathBuf::from));
     dirs
 }
@@ -2321,8 +2336,14 @@ fn process_ports(pid: u32, sockets: &BTreeMap<u64, u16>) -> BTreeSet<u16> {
 ///
 /// The manager's unit files are listed directly: on this host that is 253 system
 /// and 26 owner units read in about 2 ms, while two `systemctl list-unit-files`
-/// calls cost 260 ms inside the request that refreshes the cache. Both lists
-/// agreed name for name when compared, generator output included.
+/// calls cost 260 ms inside the request that refreshes the cache.
+///
+/// The walk has to cover `~/.config/systemd/user`, because that is where an
+/// owner's own units live. Listing only the fixed `USER_UNIT_DIRS` made every
+/// such unit unknown, so an app whose control lives in one (`dsh.service`,
+/// `opencode-web.service`) reported no unit and its card hid the service
+/// buttons. `generator_dirs` now builds the owner list from `user_unit_dirs()`,
+/// so the set matches what the manager loads.
 fn scan_units() -> BTreeSet<String> {
     let mut units = BTreeSet::new();
     for dirs in [generator_dirs(true), generator_dirs(false)] {
@@ -2351,7 +2372,7 @@ fn scan_units() -> BTreeSet<String> {
 /// names, which come from a file.
 fn generator_dirs(user: bool) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = if user {
-        USER_UNIT_DIRS.iter().map(PathBuf::from).collect()
+        user_unit_dirs()
     } else {
         SYSTEM_UNIT_DIRS.iter().map(PathBuf::from).collect()
     };
@@ -3448,6 +3469,37 @@ mod tests {
             vec!["/absolute/path".to_string()]
         );
         assert!(exec_targets("ExecStart=../run.sh relative/run.sh").is_empty());
+    }
+
+    /// The owner's own unit directory is part of every unit search path.
+    ///
+    /// Listing only the fixed `USER_UNIT_DIRS` made `dsh.service` and
+    /// `opencode-web.service` unknown even though they were loaded, so the app
+    /// card hid its start/stop/restart buttons. Both the port scan and the unit
+    /// name scan now start from `user_unit_dirs()`.
+    #[test]
+    fn the_owner_unit_directory_is_scanned_for_units() {
+        let dirs = user_unit_dirs();
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        if let Some(home) = home {
+            assert!(
+                dirs.contains(&home.join(".config/systemd/user")),
+                "the owner's ~/.config/systemd/user is in the user search path"
+            );
+        }
+        // The name scan has to see the same owner directories the port scan
+        // reads, or a unit resolves one way and not the other.
+        let scanned = generator_dirs(true);
+        for dir in user_unit_dirs() {
+            assert!(
+                scanned.contains(&dir),
+                "{dir:?} is scanned for unit names, not only for ports"
+            );
+        }
+        assert!(
+            unit_dirs().starts_with(&user_unit_dirs()[..]),
+            "the full path keeps the owner's directories first"
+        );
     }
 
     /// A unit file's command line names its port; unrelated numbers do not.
