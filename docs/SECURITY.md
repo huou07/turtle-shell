@@ -39,7 +39,9 @@ Guaranteed by the control plane:
 - Path resolution is descriptor-relative with `O_NOFOLLOW` and rejects `..`
   (`crates/server/src/files.rs`).
 - The control socket is owner-only (`0600`) and the helper rejects peers that are
-  neither root nor the owner (SO_PEERCRED check in `helper.rs` `client()`).
+  neither root nor the dashboard account (SO_PEERCRED check in `helper.rs`
+  `client()`, admitting root, the account the helper runs as, and the
+  `turtle-shell` service account the packaged dashboard uses).
 
 **Not** guaranteed, by design:
 
