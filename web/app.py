@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import base64
+import hashlib
 import hmac
 import csv
 from html.parser import HTMLParser
@@ -35,6 +36,21 @@ STATIC = ROOT / "static"
 # Content types the static server answers with. Only the shell and the PWA
 # assets are listed; anything else keeps the old octet-stream default, which
 # also means a new file type has to be added here on purpose.
+# Files the service worker precaches and therefore the ones whose change must
+# move the build stamp. Kept next to STATIC_TYPES because both describe the shell.
+SHELL_FILES = (
+    "index.html",
+    "style.css",
+    "navigation.css",
+    "product.css",
+    "app.js",
+    "navigation.js",
+    "product.js",
+    "pwa.js",
+    "sw.js",
+    "manifest.webmanifest",
+)
+
 STATIC_TYPES = {
     ".html": "text/html; charset=utf-8",
     ".css": "text/css; charset=utf-8",
@@ -1135,12 +1151,41 @@ def mutate_app_registry(change: object) -> None:
     save_app_registry({"apps": current})
 
 
+def shell_build_stamp(root: Path | None = None) -> str:
+    """Identity of the shell this server is serving.
+
+    Derived from the size and modification time of every file the service worker
+    precaches. The worker compares this instead of fetching `/` and comparing
+    bytes: the HTML only changes when the markup does, so a release that touched
+    only `style.css` (2026-12-08) left every cached worker on the previous shell
+    for as long as the browser kept it.
+    """
+    base = root or STATIC
+    hasher = hashlib.sha256()
+    for name in SHELL_FILES:
+        hasher.update(name.encode())
+        try:
+            meta = (base / name).stat()
+        except OSError:
+            hasher.update(b"missing")
+            continue
+        hasher.update(int(meta.st_size).to_bytes(8, "little"))
+        hasher.update(int(meta.st_mtime_ns).to_bytes(16, "little"))
+    return hasher.hexdigest()[:16]
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "TurtleShell/0.1"
 
     def do_GET(self) -> None:
         if self.path == "/api/health":
             self.send_json(200, {"ok": True})
+            return
+        if self.path == "/api/build":
+            # The reference server answers the same stamp the Rust server does,
+            # so the service worker's deploy check works against either backend
+            # and the browser lane can assert one contract for both.
+            self.send_json(200, {"build": shell_build_stamp()})
             return
         if self.path == "/api/metrics":
             self.send_json(200, linux_metrics())

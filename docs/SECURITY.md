@@ -34,12 +34,19 @@ Guaranteed by the control plane:
   an accepted Origin (`crates/server/src/api.rs` `gate()`, `origin_ok()`).
 - Sessions are 32 random bytes, stored only as SHA-256, cookie `ts_owner` with
   `HttpOnly; SameSite=Strict; Path=/` and `Secure` when `TS_HTTPS=true`.
-- File downloads and previews use single-use, identity-bound tickets with a TTL;
-  the general owner credential is not placed in a URL.
+- File downloads and previews use identity-bound tickets with a 15-minute TTL,
+  bound to the live session and to the exact area, path and kind they were minted
+  for (`crates/server/src/api.rs` `ticket()`, `file_ticket()`). A ticket is
+  reusable within that window — the preview page needs the same link twice — so it
+  is a time-boxed grant, not single use. Terminal tickets are the single-use
+  kind: `terminal::redeem()` removes one on the WebSocket upgrade. The general
+  owner credential is never placed in a URL.
 - Path resolution is descriptor-relative with `O_NOFOLLOW` and rejects `..`
   (`crates/server/src/files.rs`).
 - The control socket is owner-only (`0600`) and the helper rejects peers that are
-  neither root nor the owner (SO_PEERCRED check in `helper.rs` `client()`).
+  neither root nor the dashboard account (SO_PEERCRED check in `helper.rs`
+  `client()`, admitting root, the account the helper runs as, and the
+  `turtle-shell` service account the packaged dashboard uses).
 
 **Not** guaranteed, by design:
 
@@ -100,6 +107,16 @@ already encrypted by WireGuard. The cost of the terminator was a trust-store
 dependency on each of the owner's devices, not a meaningful security gain
 against anyone who cannot already read the tunnel. `TS_HTTPS` therefore stays
 unset, and the session cookie travels without `Secure`.
+
+One tunnel port is not a plain relay. DeepSeek Harness rejects any request whose
+`Origin` and `Host` do not name the authority it was launched for, and a browser
+dialling the tunnel sends the tunnel authority in both, so a raw byte pump left
+the page loaded and every API call answered 403. The DSH port therefore goes
+through a bridge that rewrites exactly those two headers to the backend's own
+loopback authority and forwards everything else — the browser's session cookie
+above all — untouched. It adds no credential on the way: the backend still
+authenticates every request from the cookie the browser itself minted, and the
+bridge authenticates nobody.
 
 The residual risk is explicit: a party that can read decrypted traffic inside
 the tunnel (a compromised VPN peer, or code running as the owner on the host)

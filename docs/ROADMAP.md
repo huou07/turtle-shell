@@ -1306,6 +1306,105 @@ it. Measured live: cursor alternates `rgb(164, 206, 120)` ↔ transparent on the
 250 px selection block paints `rgb(63, 107, 44)`; the toolbar stays inside the
 shell at both 1440×900 and 390×844.
 
+## Deploy reachability and the shell refresh, 2026-12-08 — implemented
+
+Owner report after the 0.3.20 install: the harness could not be opened through
+Turtle Shell, the VPN trusted path did not work, Vietnamese typing tore
+characters apart again, the DSH card lost its start/stop/restart buttons, and
+installing must stop taking DeepSeek Harness down.
+
+- **The harness opened a blank page from anywhere but loopback.** The fallback
+  for `STATIC_DIR` was the checkout the binary was compiled in. That path exists
+  on the build host and nowhere else, so the packaged binary answered "Static
+  files unavailable" and exited. It now resolves `STATIC_DIR`, then `web/static`
+  beside the executable (the release layout ships `bin/` and `web/` as
+  siblings), then the checkout. This is also why the fresh-machine browser lane
+  could not start the published binary it downloaded.
+- **The shipped CSS fix never reached an open tab.** `sw.js` decided "is this a
+  new deploy?" by fetching `/` and comparing bytes. HTML only changes when the
+  markup does, and the IME preedit fix touched only `style.css`, so the worker
+  kept serving the previous shell for as long as the browser kept it: the fix
+  was live on disk and invisible in the browser, which reads exactly like a
+  regression. `/api/build` now publishes a stamp derived from the precached
+  files (both backends), the worker records it at install and compares it, and
+  the cache name moved to `ts-shell-v8`.
+- **Installing restarted the harness.** The single-user installer treated
+  `dsh.service` and `opencode-web.service` as pre-rename leftovers and ran
+  `disable --now` on them, then started them again at the end. They are the
+  units the script writes. Only `ts-helper`/`ts-dsh`/`ts-opencode` are retired
+  now, and a unit whose port is already served is enabled and left untouched —
+  neither stopped nor restarted. The rollback path no longer disables them
+  either.
+
+## Local release lane, 2026-12-08 — implemented
+
+Owner decision: releases are built and published from this Debian host from now
+on. CI stops being a build lane and keeps only a fast fresh-machine mechanisms
+check. The reason is identity, not speed: the artifact the owner runs should be
+the artifact that was compiled here, and a second build path only creates a
+second set of bytes to explain.
+
+- `tools/release-local.sh VERSION` is the release. It refuses a dirty tree or a
+  non-`main` branch, runs `make check`, compiles with the pinned toolchain,
+  smokes the HTTP boundary, audits the locked graph with
+  `tools/release-audit.py`, runs the package-lifecycle fixtures, builds the
+  `.deb` twice and compares the bytes, runs Lintian, writes honest notes, then
+  tags and publishes. `--dry-run` stops before the tag.
+- `tools/verify-release.py` is the independent check of a published or local
+  asset set: completeness, package checksum, an audit `status: pass` bound to
+  this `Cargo.lock`, tag/version agreement, the dashboard UI inside the package,
+  and a `SOURCE.txt` naming a full commit and the local build path. It rebuilds
+  nothing.
+- `.github/workflows/ci.yml` no longer installs a toolchain or compiles
+  anything: `framework`, `python-mechanisms`, `browser-mechanisms` and
+  `secret-scan`, with the aggregate still named `release-gate` because the
+  `main-safety` ruleset requires that status context. `make` gained the split
+  `lint-python`, `test-python`, `test-package`, `lint-rust`, `test-rust`,
+  `build-release` and `release` targets so CI calls exactly the lanes that need
+  no compiler.
+- The Rust browser lane takes `TS_E2E_BINARY`, so it can run the published
+  `.deb` binary on a clean runner instead of `cargo build`. With no published
+  artifact the lane reports UNVERIFIED rather than passing on a fake build.
+- `.github/workflows/release.yml` became a guard: it downloads the published
+  assets and runs the verifier. A tag can no longer publish bytes that CI built,
+  because CI does not build.
+- Accepted cost: the `.deb` now declares the libc floor of the build host.
+  Debian trixie produces `libc6 (>= 2.39)`, so
+  `tools/release-local.sh` compares the floor with the previous release and
+  refuses to raise it unless `--allow-newer-glibc` is passed. 0.3.20 already
+  shipped `2.39`, so this release does not narrow compatibility further.
+
+## DSH reachability and the IME preedit, 2026-12-08 — implemented
+
+Owner report after the 0.3.20 install: the harness could no longer be opened
+through Turtle Shell, the VPN trusted path did not work, the Vietnamese typing
+tearing was back, and the DSH card had lost its start/stop/restart buttons.
+
+- **The buttons.** `scan_units()` walked `USER_UNIT_DIRS` for its user scope,
+  and that list holds only the distribution's unit directories — never
+  `$HOME/.config/systemd/user`, where every single-user unit lives. No unit
+  meant `unit: null` in `/api/apps`, and the card renders its buttons only when
+  a unit is known. The owner unit directory is now part of the search path the
+  port scan already used (`user_unit_dirs()`), so `dsh.service` and
+  `opencode-web.service` resolve again. Regression test:
+  `the_owner_unit_directory_is_scanned_for_units`.
+- **The trusted path.** DSH refuses any request whose `Origin` and `Host` do not
+  name the authority it was launched for, and the DSH tunnel port was a raw byte
+  pump, so the page loaded and every RPC answered 403. That port now goes
+  through `native_proxy::bridge`, which rewrites exactly those two headers,
+  keeps the browser's cookie, hands a bare landing request its published token,
+  and stops parsing once an upgrade handshake passes so the mux socket tunnels
+  as frames. A first version rewrote only the first request of a connection;
+  the browser reuses one keep-alive connection, so it still 403'd. Measured
+  through `10.8.0.1:3080`: shell 185 chars with no failed API call and the
+  `remote.mux` socket open, where before it was 171 chars with every POST 403.
+- **The typing.** Not `IUTF8`, which is still set and still verified live. xterm
+  paints the in-progress preedit into `.composition-view`, and that element
+  inherited the page font (Inter 14px) instead of the grid's (13px monospace),
+  so a Vietnamese preedit measured wider than the cells it covered and shifted
+  the moment it committed. The overlay now measures 7.83 px per character,
+  exactly one grid cell.
+
 ## Vietnamese line editing and continuous terminal scrolling, 2026-12-02 — implemented and released in v0.3.12
 
 Owner report: typing Vietnamese with a Telex-style IME tore the characters

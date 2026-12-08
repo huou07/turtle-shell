@@ -122,6 +122,52 @@ class CleanInstallTests(unittest.TestCase):
             self.assertNotIn(token, str(caught.exception))
             self.assertEqual(list(root.iterdir()), [])
 
+    def test_launcher_trusts_the_relay_the_pinned_and_the_lan_authority(self):
+        with patch.object(launcher, "interface_host", side_effect=lambda name: {"wg0": "10.8.0.1:3080", "wlp0s20f3": "192.168.1.8:3080"}.get(name)):
+            with patch.dict(os.environ, {"DSH_TRUSTED_HOST": "relay.example:3080", "DSH_LAN_INTERFACE": "wlp0s20f3"}):
+                trusted = launcher.trusted_hosts()
+        self.assertEqual(trusted, ["relay.example:3080", "10.8.0.1:3080", "192.168.1.8:3080"])
+
+    def test_launcher_reports_a_relay_that_never_appears(self):
+        stderr = io.StringIO()
+        with patch.object(launcher, "interface_host", return_value=None), patch.dict(os.environ, {"DSH_TRUST_WAIT": "0"}), contextlib.redirect_stderr(stderr):
+            with patch.object(launcher, "TRUST_WAIT_SECONDS", 0.0):
+                trusted = launcher.trusted_hosts()
+        self.assertEqual(trusted, [])
+        self.assertIn("no address", stderr.getvalue())
+
+    def test_single_user_installer_ships_the_reviewed_launcher_and_no_dead_scanner(self):
+        installer = (ROOT / "deploy/install-single-user.sh").read_text()
+        self.assertIn('LAUNCHER=$REPO/deploy/dsh-dashboard-launcher.py', installer)
+        self.assertNotIn("gitleaks", installer)
+        self.assertNotIn("TS_SCANNER_CONFIG", installer)
+        # A NOPASSWD sudoers rule must not be defeated by `sudo -v` asking for a
+        # password the owner never has to type.
+        self.assertIn("sudo -n true 2>/dev/null || sudo -v", installer)
+
+    def test_single_user_installer_never_stops_a_running_harness(self):
+        # The owner ruled out taking DeepSeek Harness down during an upgrade. The
+        # old script ran `systemctl --user disable --now dsh.service
+        # opencode-web.service` before rewriting those units, which stopped the
+        # live harness every time the installer ran.
+        installer = (ROOT / "deploy/install-single-user.sh").read_text()
+        self.assertNotIn(
+            'OLD_USER_UNITS="dsh.service opencode-web.service',
+            installer,
+            "dsh.service and opencode-web.service are the units this script writes; "
+            "retiring them as pre-rename leftovers stops the live harness",
+        )
+        self.assertNotIn(
+            'systemctl --user start turtle-shell.service dsh.service opencode-web.service',
+            installer,
+        )
+        # A port that is already served is left alone, and the rollback path only
+        # touches the two units this run started.
+        self.assertIn('port_busy', installer)
+        rollback = installer[installer.index('rollback() {'):installer.index('log "Stopping packaged services"')]
+        self.assertNotIn('dsh.service', rollback)
+        self.assertNotIn('opencode-web.service', rollback)
+
     def test_dsh_launcher_stops_child_and_exits_nonzero_when_handoff_fails(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

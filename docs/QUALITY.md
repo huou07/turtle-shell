@@ -15,8 +15,8 @@ Last reviewed: 2026-10-18.
 | Target | Claimed support | Evidence class | Last exact-source run |
 |---|---|---|---|
 | Debian Linux, owner host (live dashboard) | installed and healthy at version 0.3.x | MEASURED (live health) | systemd units + version check |
-| Debian package (`.deb`) | built by the release workflow | VERIFIED_NATIVE only for the artifact the workflow produced | hosted `release.yml` |
-| Browser matrix (Python and Rust lanes) | dashboard journeys on a disposable runner | VERIFIED_BEHAVIORAL | hosted `ci.yml` |
+| Debian package (`.deb`) | built on the owner's Debian host by `tools/release-local.sh` | VERIFIED_NATIVE only for the artifact that host produced | owner host + hosted `release.yml` (verify only) |
+| Browser matrix (Python and Rust lanes) | dashboard journeys on a disposable runner; the Rust lane runs the published binary | VERIFIED_BEHAVIORAL | hosted `ci.yml` |
 | Disposable guest lab | packaging and adversarial-API acceptance | hosted CI runners | removed 2026-12-01; hosted jobs are the only disposable environment |
 | Windows / macOS | not claimed | — | — |
 
@@ -29,12 +29,12 @@ or cross-platform support.
 | Attribute | Target | How it is measured | Gate that enforces it | Current status |
 |---|---|---|---|---|
 | Correctness | admission gate passes | `bash tools/acceptance.sh` | acceptance | see recorded result |
-| Correctness (source) | Python reference, deploy scripts and tests | `make check` | verify | see recorded result |
+| Correctness (source) | Python reference, deploy scripts and tests | `make check`; CI runs its toolchain-free subset (`make lint-python test-python test-package`) | verify | see recorded result |
 | Security | PAM owner authentication, CSRF/Origin gate, peer-checked helper IPC, RustSec audit fails closed | `tools/release-audit.py` | CI jobs `secret-scan` and `package-lifecycle` | repository secret scan is gated; host-level review stays owner evidence, and there is no runtime scanner by design |
 | Performance | resource cost of the Rust server and the guest baseline | `tools/check-performance-budget.py` over `tools/measure-product.py` | acceptance (`tools/acceptance.sh` performance lane) | bounded budget enforced on the named machine class; see Performance budget |
 | Reliability | service health, restart, rollback of a package install | lifecycle scripts + systemd | lab/manual | partial |
 | Accessibility / UX | roles, focus paths and screenshots in the browser matrix | `tests/e2e/ux.spec.mjs` | CI browser lane | verified for covered journeys; no pixel assertions |
-| Compatibility | Debian package on the supported release | hosted workflow | `release.yml` | hosted authority |
+| Compatibility | Debian package on the supported release; the libc floor follows the build host | `tools/release-local.sh` refuses a floor above 2.36 unless told otherwise, and `release.yml` verifies the published floor | host lane + `release.yml` | host authority for the artifact, hosted for its published set |
 | Maintainability | docs index complete, links resolve, framework checks | `tools/check-framework.py` | CI + `make check` | index is now complete and gated: every `docs/**/*.md` needs a `Current`/`Historical` entry |
 | Cost | package size and build time | builder output | manual | partially measured |
 
@@ -138,8 +138,14 @@ different SHA is `STALE`, not evidence for HEAD, and a skipped or not-run lane i
   backends when `node_modules` and node are present, and `--full` adds the release
   build. It writes the AEH gate report to `.hub/gate-report.json`, naming the
   contract gates it covered and every lane it did not run.
-- Release gate: hosted CI (`ci.yml`, `release.yml`) with the aggregate
-  `release-gate` job, plus the owner's lab for guest and package acceptance.
+- Release gate: **the owner's host**. `tools/release-local.sh VERSION` runs the
+  source gate, the pinned-toolchain release build, the HTTP smoke, the RustSec
+  audit, the package-lifecycle fixtures, two hash-identical `.deb` builds and
+  Lintian, then tags and publishes. Hosted CI only re-checks the fresh-machine
+  mechanisms and keeps the aggregate `release-gate` context the branch ruleset
+  requires; hosted `release.yml` verifies the published assets and rebuilds
+  nothing. A release is not "CI green": it is a named commit, a named host, and
+  the artifact that host produced.
 - A skipped, missing or unavailable check is `UNVERIFIED`; it is never PASS.
 - Hosted evidence: after a successful hosted run for the current commit,
   `bash tools/record-hosted-evidence.sh <workflow>` records it in `.hub/hosted-evidence.json`. The Hub

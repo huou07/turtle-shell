@@ -1194,15 +1194,21 @@ fn collect_processes(api: &Api) -> Value {
     let (total, _) = cpu_counters(&read("/proc/stat"));
     let ram = *memory().get("MemTotal").unwrap_or(&0);
     let cores = logical_cores().unwrap_or(1) as f64;
-    let mut sample = api.samples.lock().expect("lock poisoned");
-    let delta = sample.process_total.and_then(|(old, last)| {
-        let gap = at.duration_since(last).as_secs_f64();
-        if gap > 0. && gap <= 30. {
-            total.checked_sub(old).filter(|n| *n > 0)
-        } else {
-            None
-        }
-    });
+    // Read the previous sample and release the lock before walking /proc. The
+    // walk reads two files per process, and holding the mutex across it made
+    // every concurrent /api/metrics request wait for the whole sweep.
+    let (delta, previous) = {
+        let sample = api.samples.lock().unwrap_or_else(|e| e.into_inner());
+        let delta = sample.process_total.and_then(|(old, last)| {
+            let gap = at.duration_since(last).as_secs_f64();
+            if gap > 0. && gap <= 30. {
+                total.checked_sub(old).filter(|n| *n > 0)
+            } else {
+                None
+            }
+        });
+        (delta, sample.processes.clone())
+    };
     let mut current = HashMap::new();
     let mut processes = Vec::new();
     let mut owners = HashMap::new();
@@ -1218,8 +1224,7 @@ fn collect_processes(api: &Api) -> Value {
             continue;
         };
         current.insert(pid, (ticks, started));
-        let cpu = sample
-            .processes
+        let cpu = previous
             .get(&pid)
             .filter(|(_, s)| *s == started)
             .and_then(|(old, _)| {
@@ -1246,8 +1251,11 @@ fn collect_processes(api: &Api) -> Value {
         let name = read(proc.join("comm")).trim().to_string();
         processes.push(json!({"pid":pid,"name":if name.is_empty(){fallback}else{name},"owner":owner,"cpu_percent":cpu,"memory_bytes":rss,"memory_percent":percent(rss,ram,2)}));
     }
-    sample.processes = current;
-    sample.process_total = Some((total, at));
+    {
+        let mut sample = api.samples.lock().unwrap_or_else(|e| e.into_inner());
+        sample.processes = current;
+        sample.process_total = Some((total, at));
+    }
     processes.sort_by(|a, b| {
         b["cpu_percent"]
             .as_f64()
@@ -1608,12 +1616,16 @@ fn private_services() -> Vec<Value> {
         .unwrap_or(Value::Null);
     v["services"].as_array().cloned().unwrap_or_default()
 }
+/// A relay port from the compiled service list, else `default`.
+///
+/// The list is a deployment file, but it is still data: a value outside the TCP
+/// range falls back to the declared default instead of truncating into a port
+/// nobody listed.
 fn port(id: &str, default: u16) -> u16 {
     private_services()
         .iter()
         .find(|s| s["id"] == id)
-        .and_then(|s| s["wireguard_port"].as_u64())
-        .map(|n| n as u16)
+        .and_then(|s| u16::try_from(s["wireguard_port"].as_u64()?).ok())
         .unwrap_or(default)
 }
 fn valid_url(v: &Value) -> Option<reqwest::Url> {
@@ -1751,6 +1763,24 @@ fn validate_apps(config: &Value) -> Result<Vec<Value>, ()> {
 fn registry_path() -> PathBuf {
     env_path_or("APPS_FILE", || crate::paths::state().join("apps.json"))
 }
+
+/// Read the application registry, treating an absent file as an empty registry.
+///
+/// A layout that has never registered an app carries no `apps.json`; reading
+/// that as zero applications is what lets the first add succeed. A file that
+/// exists but does not parse stays an error, so a damaged registry is never
+/// silently replaced by an empty one.
+fn read_registry() -> Value {
+    let path = registry_path();
+    match fs::symlink_metadata(&path) {
+        Ok(_) => read_json(&path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({"apps":[]}),
+        // An unreadable registry must not look like an empty one: `read_json`
+        // answers null and `validate_apps` rejects that, so the caller reports
+        // the registry as unavailable instead of silently starting over.
+        Err(_) => Value::Null,
+    }
+}
 fn health(url: &str, method: &str) -> String {
     let Some(client) = http_client(1000) else {
         return "unavailable".into();
@@ -1788,7 +1818,7 @@ fn health(url: &str, method: &str) -> String {
     }
 }
 fn collect_apps(api: &Api) -> Value {
-    let Ok(items) = validate_apps(&read_json(registry_path())) else {
+    let Ok(items) = validate_apps(&read_registry()) else {
         return json!({"available":false,"reason":"Application configuration is unavailable or invalid.","apps":[]});
     };
     // Resolving the unit is what lets the card offer start/stop/restart at all,
@@ -1952,6 +1982,9 @@ const SYSTEM_UNIT_DIRS: [&str; 4] = [
 ];
 
 /// Directories the owner's manager reads unit files from, most specific first.
+///
+/// The owner's own `~/.config/systemd/user` is not a constant because it depends
+/// on `$HOME`; `user_unit_dirs()` puts it in front of these.
 const USER_UNIT_DIRS: [&str; 4] = [
     "/etc/systemd/user",
     "/run/systemd/user",
@@ -1959,11 +1992,14 @@ const USER_UNIT_DIRS: [&str; 4] = [
     "/usr/lib/systemd/user",
 ];
 
-/// Unit directories for this host: the owner's manager first, then the system's.
+/// The owner's manager search path: `$HOME`-relative entries first, then the
+/// fixed ones.
 ///
-/// `XDG_CONFIG_HOME` and `$HOME` are read because an owner unit usually lives in
-/// `~/.config/systemd/user`; the rest is systemd's fixed search path.
-fn unit_dirs() -> Vec<PathBuf> {
+/// Every reader of unit files has to use this, not the constants alone. A unit
+/// the owner installed for one account lives in `~/.config/systemd/user`, so a
+/// scan built from the constants reports that unit as unknown and the app card
+/// loses its start/stop/restart controls even though the unit exists.
+fn user_unit_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
         dirs.push(PathBuf::from(config).join("systemd/user"));
@@ -1974,6 +2010,15 @@ fn unit_dirs() -> Vec<PathBuf> {
         dirs.push(home.join(".local/share/systemd/user"));
     }
     dirs.extend(USER_UNIT_DIRS.iter().map(PathBuf::from));
+    dirs
+}
+
+/// Unit directories for this host: the owner's manager first, then the system's.
+///
+/// `XDG_CONFIG_HOME` and `$HOME` are read because an owner unit usually lives in
+/// `~/.config/systemd/user`; the rest is systemd's fixed search path.
+fn unit_dirs() -> Vec<PathBuf> {
+    let mut dirs = user_unit_dirs();
     dirs.extend(SYSTEM_UNIT_DIRS.iter().map(PathBuf::from));
     dirs
 }
@@ -2291,8 +2336,14 @@ fn process_ports(pid: u32, sockets: &BTreeMap<u64, u16>) -> BTreeSet<u16> {
 ///
 /// The manager's unit files are listed directly: on this host that is 253 system
 /// and 26 owner units read in about 2 ms, while two `systemctl list-unit-files`
-/// calls cost 260 ms inside the request that refreshes the cache. Both lists
-/// agreed name for name when compared, generator output included.
+/// calls cost 260 ms inside the request that refreshes the cache.
+///
+/// The walk has to cover `~/.config/systemd/user`, because that is where an
+/// owner's own units live. Listing only the fixed `USER_UNIT_DIRS` made every
+/// such unit unknown, so an app whose control lives in one (`dsh.service`,
+/// `opencode-web.service`) reported no unit and its card hid the service
+/// buttons. `generator_dirs` now builds the owner list from `user_unit_dirs()`,
+/// so the set matches what the manager loads.
 fn scan_units() -> BTreeSet<String> {
     let mut units = BTreeSet::new();
     for dirs in [generator_dirs(true), generator_dirs(false)] {
@@ -2321,7 +2372,7 @@ fn scan_units() -> BTreeSet<String> {
 /// names, which come from a file.
 fn generator_dirs(user: bool) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = if user {
-        USER_UNIT_DIRS.iter().map(PathBuf::from).collect()
+        user_unit_dirs()
     } else {
         SYSTEM_UNIT_DIRS.iter().map(PathBuf::from).collect()
     };
@@ -2342,14 +2393,20 @@ fn generator_dirs(user: bool) -> Vec<PathBuf> {
 /// much for a health poll every five seconds but far too little to matter once a
 /// minute, and unit files change only when the owner installs something.
 fn known_units(api: &Api) -> Arc<UnitScope> {
-    let mut guard = api.units.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, scope)) = guard.as_ref() {
-        if at.elapsed() < Duration::from_secs(60) {
-            return scope.clone();
+    // Look under the lock, scan without it: `UnitScope::read()` walks /proc and
+    // the unit directories, and holding the mutex across that made every card
+    // that needs a unit name wait for one scan. Two concurrent misses scan
+    // twice; the later result is the one kept.
+    {
+        let guard = api.units.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, scope)) = guard.as_ref() {
+            if at.elapsed() < Duration::from_secs(60) {
+                return scope.clone();
+            }
         }
     }
     let scope = Arc::new(UnitScope::read());
-    *guard = Some((Instant::now(), scope.clone()));
+    *api.units.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), scope.clone()));
     scope
 }
 
@@ -2472,8 +2529,7 @@ fn control_app_service(api: &Api, request: &Value) -> Result<Value, String> {
     if name.is_empty() {
         return Err("Choose an application".into());
     }
-    let items = validate_apps(&read_json(registry_path()))
-        .map_err(|_| "Application registry unavailable")?;
+    let items = validate_apps(&read_registry()).map_err(|_| "Application registry unavailable")?;
     let app = items
         .iter()
         .find(|i| folded(i["name"].as_str().unwrap_or("")) == folded(name))
@@ -2538,14 +2594,28 @@ fn save_apps(path: &Path, items: Vec<Value>) -> std::io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| std::io::Error::other("registry parent absent"))?;
-    let metadata = fs::symlink_metadata(path)?;
-    if fs::symlink_metadata(parent)?.file_type().is_symlink()
-        || !parent.is_dir()
-        || !metadata.is_file()
-        || metadata.file_type().is_symlink()
+    let directory = fs::symlink_metadata(parent)?;
+    if directory.file_type().is_symlink() || !directory.is_dir() {
+        return Err(std::io::Error::other("registry unavailable"));
+    }
+    // A first save creates the file; anything already there must be a regular
+    // file this function may replace by rename. The temp file inherits the
+    // directory's group when there is no earlier file to copy it from, because
+    // the dashboard account and the owner share it on both layouts.
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    if metadata
+        .as_ref()
+        .is_some_and(|m| m.file_type().is_symlink() || !m.is_file())
     {
         return Err(std::io::Error::other("registry unavailable"));
     }
+    let gid = metadata
+        .as_ref()
+        .map_or_else(|| directory.gid(), |m| m.gid());
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -2564,7 +2634,7 @@ fn save_apps(path: &Path, items: Vec<Value>) -> std::io::Result<()> {
         // SAFETY: `output` owns a live descriptor for the duration of the call
         // and both ids come from the kernel (`geteuid`, the parent's metadata).
         unsafe {
-            if libc::fchown(output.as_raw_fd(), libc::geteuid(), metadata.gid()) != 0 {
+            if libc::fchown(output.as_raw_fd(), libc::geteuid(), gid) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
         }
@@ -2579,7 +2649,7 @@ fn save_apps(path: &Path, items: Vec<Value>) -> std::io::Result<()> {
 }
 fn change_apps(change: &Value) -> Result<(), ()> {
     let path = registry_path();
-    let mut items = validate_apps(&read_json(&path))?;
+    let mut items = validate_apps(&read_registry())?;
     let name = change["name"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
@@ -2757,7 +2827,7 @@ fn icon_links(html: &str) -> Vec<String> {
     out
 }
 fn app_icon(name: &str) -> Option<(String, Vec<u8>)> {
-    let apps = validate_apps(&read_json(registry_path())).ok()?;
+    let apps = validate_apps(&read_registry()).ok()?;
     let app = apps
         .iter()
         .find(|i| folded(i["name"].as_str().unwrap_or("")) == folded(name))?;
@@ -2835,13 +2905,20 @@ async fn icon(State(api): State<Shared>, Query(query): Query<Vec<(String, String
         if name.chars().count() > 60 {
             return None;
         }
-        let mut icons = api.icons.lock().expect("lock poisoned");
-        if let Some((at, value)) = icons.get(&name) {
-            if at.elapsed() < Duration::from_secs(300) {
-                return value.clone();
+        // Look with the cache lock held, fetch without it: `app_icon` performs up
+        // to 500 ms of loopback HTTP, and holding the map across that would queue
+        // every other card's icon behind one slow app. A concurrent duplicate
+        // fetch costs one extra request and the later insert wins.
+        {
+            let icons = api.icons.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, value)) = icons.get(&name) {
+                if at.elapsed() < Duration::from_secs(300) {
+                    return value.clone();
+                }
             }
         }
         let value = app_icon(&name);
+        let mut icons = api.icons.lock().unwrap_or_else(|e| e.into_inner());
         if icons.len() >= 20 {
             if let Some(old) = icons
                 .iter()
@@ -3394,6 +3471,37 @@ mod tests {
         assert!(exec_targets("ExecStart=../run.sh relative/run.sh").is_empty());
     }
 
+    /// The owner's own unit directory is part of every unit search path.
+    ///
+    /// Listing only the fixed `USER_UNIT_DIRS` made `dsh.service` and
+    /// `opencode-web.service` unknown even though they were loaded, so the app
+    /// card hid its start/stop/restart buttons. Both the port scan and the unit
+    /// name scan now start from `user_unit_dirs()`.
+    #[test]
+    fn the_owner_unit_directory_is_scanned_for_units() {
+        let dirs = user_unit_dirs();
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        if let Some(home) = home {
+            assert!(
+                dirs.contains(&home.join(".config/systemd/user")),
+                "the owner's ~/.config/systemd/user is in the user search path"
+            );
+        }
+        // The name scan has to see the same owner directories the port scan
+        // reads, or a unit resolves one way and not the other.
+        let scanned = generator_dirs(true);
+        for dir in user_unit_dirs() {
+            assert!(
+                scanned.contains(&dir),
+                "{dir:?} is scanned for unit names, not only for ports"
+            );
+        }
+        assert!(
+            unit_dirs().starts_with(&user_unit_dirs()[..]),
+            "the full path keeps the owner's directories first"
+        );
+    }
+
     /// A unit file's command line names its port; unrelated numbers do not.
     #[test]
     fn a_unit_file_declares_only_its_own_port() {
@@ -3679,6 +3787,27 @@ mod tests {
             &origin.join("http://user@127.0.0.1:3000/icon").unwrap()
         ));
     }
+    /// A fresh layout has no registry file until the first app is registered,
+    /// so the first save must create it instead of failing with "invalid or
+    /// could not be saved". The created file keeps group access for the owner.
+    #[test]
+    fn first_registry_save_creates_the_file() {
+        let root = fixture();
+        let path = root.join("apps.json");
+        save_apps(&path, vec![json!({"name":"First"})]).unwrap();
+        assert_eq!(read_json(&path)["apps"][0]["name"], "First");
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o660
+        );
+        // An existing directory in the file's place is still refused.
+        let occupied = root.join("directory.json");
+        fs::create_dir(&occupied).unwrap();
+        assert!(save_apps(&occupied, vec![]).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn atomic_registry_save_rejects_symlinks() {
         let root = fixture();

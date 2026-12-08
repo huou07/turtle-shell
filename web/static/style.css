@@ -141,3 +141,21 @@ footer{margin-top:-4px}
   main:has(#page-home:not([hidden])) footer a{font-size:10px}
 }
 .metric-card[data-metric=network] .net-legend span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* xterm draws the in-progress IME preedit in `.composition-view`, and that
+   element inherits the page font rather than the terminal's. A Vietnamese
+   preedit then measures wider than the cells it covers and shifts sideways the
+   moment it commits, which reads as the characters jumping. Match the grid so
+   the preedit occupies exactly the cells the committed text will. */
+/* Doubled class so this wins over the vendor sheet, which loads later. */
+.xterm .composition-view.composition-view {
+  background: #101916;
+  color: #f0f3ee;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+  line-height: 1.25;
+  letter-spacing: normal;
+}
+@media (max-width: 700px) {
+  .xterm .composition-view.composition-view { font-size: 12px; }
+}

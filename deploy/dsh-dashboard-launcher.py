@@ -8,6 +8,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
@@ -19,14 +20,20 @@ PORT = 3080
 URL_FILE = Path(os.environ.get("DSH_URL_FILE", "/run/ts/dsh-link/url"))
 TOKEN_URL = re.compile(r"^/\?token=[A-Za-z0-9_-]{32,128}$")
 DSH = Path.home() / ".local/bin/dsh"
+# wg0 belongs to a system unit this user-level launcher cannot order after, so a
+# single sample taken before the interface exists would drop the trust entry for
+# the whole lifetime of the process. Wait for it instead, and let an owner who
+# knows the relay authority pin it in DSH_TRUSTED_HOST and skip the race.
+TRUST_WAIT_SECONDS = float(os.environ.get("DSH_TRUST_WAIT", "60"))
+TRUST_POLL_SECONDS = 0.5
 
 
 class PublicationError(RuntimeError):
     """The dashboard handoff failed; never include the candidate URL."""
 
 
-def wg_trusted_host(interface: str = 'wg0') -> str | None:
-    """Trust the address of an explicitly selected dashboard relay interface."""
+def interface_host(interface: str) -> str | None:
+    """Read the first IPv4 address of one interface, or None if it has none."""
     try:
         result = subprocess.run(
             ["/usr/sbin/ip", "-j", "-4", "addr", "show", "dev", interface],
@@ -43,6 +50,49 @@ def wg_trusted_host(interface: str = 'wg0') -> str | None:
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
     return None
+
+
+def wg_trusted_host(interface: str = "wg0", timeout: float | None = None) -> str | None:
+    """Trust the address of one relay interface, waiting ``timeout`` for it to appear.
+
+    A cold standby link is passed a zero timeout, because its absence is the
+    expected state rather than a race. ``None`` means the configured wait.
+    """
+    deadline = time.monotonic() + max(TRUST_WAIT_SECONDS if timeout is None else timeout, 0)
+    while True:
+        host = interface_host(interface)
+        if host or time.monotonic() >= deadline:
+            return host
+        time.sleep(TRUST_POLL_SECONDS)
+
+
+def configured_hosts() -> list[str]:
+    """Read the authorities the owner pinned in ``DSH_TRUSTED_HOST``."""
+    hosts: list[str] = []
+    for value in os.environ.get("DSH_TRUSTED_HOST", "").replace(",", " ").split():
+        if value and value not in hosts:
+            hosts.append(value)
+    return hosts
+
+
+def trusted_hosts() -> list[str]:
+    """Return every authority DSH should accept for the private dashboard."""
+    trusted = configured_hosts()
+    relay = wg_trusted_host()
+    if relay and relay not in trusted:
+        trusted.append(relay)
+    elif not relay:
+        print(
+            f"DSH trust setup: wg0 has no address after {TRUST_WAIT_SECONDS:g}s; "
+            "browser requests through the VPN relay will be refused until this "
+            "service is restarted.",
+            file=sys.stderr,
+            flush=True,
+        )
+    lan = wg_trusted_host(os.environ.get("DSH_LAN_INTERFACE", "wlp0s20f3"), timeout=0)
+    if lan and lan not in trusted:
+        trusted.append(lan)
+    return trusted
 
 
 def save_url(line: str) -> None:
@@ -107,12 +157,12 @@ def main() -> int:
     env = os.environ.copy()
     env.update({"HOME": str(Path.home()), "DSH_HOME": str(Path.home() / ".dsh")})
     argv = [str(DSH), "--profile", "web", "--no-open", "--host", "127.0.0.1", "--port", str(PORT)]
-    host = wg_trusted_host()
-    if host:
-        argv.extend(["--trusted-host", host])
-    lan_host = wg_trusted_host(os.environ.get('DSH_LAN_INTERFACE', 'wlp0s20f3'))
-    if lan_host and lan_host != host:
-        argv.extend(["--trusted-host", lan_host])
+    trusted = trusted_hosts()
+    for value in trusted:
+        argv.extend(["--trusted-host", value])
+    # Journal the accepted authorities so a missing one is visible next time
+    # instead of surfacing as an unexplained "no connection" in the browser.
+    print(f"DSH trusted hosts: {', '.join(trusted) or 'none'}", file=sys.stderr, flush=True)
     child = subprocess.Popen(
         argv,
         stdin=subprocess.DEVNULL,

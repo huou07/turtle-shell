@@ -19,7 +19,7 @@
 // replaced has to drop files the previous one cached under the old name — the
 // terminal script in particular, which is cached on first use and never part of
 // the precache list.
-const CACHE = 'ts-shell-v7';
+const CACHE = 'ts-shell-v8';
 const SHELL_URL = '/';
 const SHELL = [
   '/',
@@ -50,10 +50,33 @@ const SHELL = [
 // Paths that are never answered from a cache: owner data and the one-time
 // asset endpoints. The terminal is a WebSocket and raises no fetch event.
 const NEVER_CACHE = /^\/api\//;
+// The stamp lives in the same cache as the shell so a wiped cache forces a
+// refresh; it is not a file the server serves.
+const BUILD_STAMP_KEY = '/__ts_build';
 // How long a served shell is trusted before it is revalidated against the
 // server. Between checks a reload costs zero requests; after one it costs one
-// conditional GET for the HTML.
+// conditional GET for the build stamp.
 const CHECK_INTERVAL_MS = 5 * 60 * 1000;
+
+// The deploy check compares a build stamp, not the HTML.
+//
+// Comparing `/` byte for byte looked sufficient and was not: the shell's HTML
+// changes only when the markup does, and a release that touches only
+// `style.css` (the 2026-12-08 IME preedit fix was exactly that) leaves it
+// byte-identical. Every worker then kept serving the previous shell for as long
+// as the browser kept the worker, so a shipped CSS fix never reached the
+// owner's tabs — the fix looked reverted. `/api/build` names the running
+// release and changes whenever any shell file does, because it is derived from
+// the files the server is actually serving.
+const BUILD_URL = '/api/build';
+
+// Release identity the server advertises; the shell is refreshed when it moves.
+async function servedBuild() {
+  const response = await fetch(fresh(BUILD_URL));
+  if (!response.ok) return null;
+  const body = await response.json().catch(() => null);
+  return typeof body?.build === 'string' ? body.build : null;
+}
 
 // `reload` bypasses the HTTP cache, so the shell is this build's bytes and not
 // a copy the browser stored before the deploy.
@@ -65,7 +88,12 @@ async function fillShell(cache) {
 
 self.addEventListener('install', event => {
   event.waitUntil((async () => {
-    await fillShell(await caches.open(CACHE));
+    const cache = await caches.open(CACHE);
+    await fillShell(cache);
+    // Remember which build this precache came from so the first deploy check
+    // compares against it instead of treating a fresh install as a new release.
+    const build = await servedBuild().catch(() => null);
+    if (build) await cache.put(BUILD_STAMP_KEY, new Response(build));
     await self.skipWaiting();
   })());
 });
@@ -109,15 +137,37 @@ let checkedAt = 0;
 async function checkForDeploy(cache, cached) {
   if (Date.now() - checkedAt < CHECK_INTERVAL_MS) return;
   checkedAt = Date.now();
-  let response;
+  let build;
   try {
-    response = await fetch(fresh(SHELL_URL));
+    build = await servedBuild();
   } catch {
     return; // offline: the cached shell is the answer
   }
-  if (!response.ok) return;
-  if (await sameBytes(response, cached)) return;
-  await refreshShell(cache);
+  // A server that does not answer the stamp is from a build that predates it.
+  // Fall back to the byte comparison so an older host still refreshes when its
+  // HTML changes, instead of pinning the shell forever.
+  if (build === null) {
+    let response;
+    try {
+      response = await fetch(fresh(SHELL_URL));
+    } catch {
+      return;
+    }
+    if (!response.ok) return;
+    if (await sameBytes(response, cached)) return;
+    await refreshShell(cache);
+    return;
+  }
+  const store = await caches.open(CACHE);
+  const stored = await store.match(BUILD_STAMP_KEY);
+  const known = stored ? (await stored.text()) : null;
+  if (known === build) return;
+  // No stamp yet means this worker either just installed (its own precache is
+  // current) or was written before the stamp existed. Recording the build
+  // without refreshing keeps a first visit from reloading the page it is
+  // painting; a stamp that is present and different is a real deploy.
+  if (known !== null) await refreshShell(cache);
+  await store.put(BUILD_STAMP_KEY, new Response(build));
 }
 
 self.addEventListener('fetch', event => {

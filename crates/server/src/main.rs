@@ -214,9 +214,7 @@ fn run() -> Result<(), String> {
     if port == 0 {
         return Err("Port must be nonzero".into());
     }
-    let root = std::env::var_os("STATIC_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/static"));
+    let root = static_root(std::env::var_os("STATIC_DIR").map(PathBuf::from));
     if !root.is_dir() {
         return Err("Static files unavailable".into());
     }
@@ -270,9 +268,56 @@ pub fn bounded_spawn(task: impl FnOnce() + Send + 'static) {
     });
 }
 
+/// Resolve the directory that holds the dashboard's static files.
+///
+/// `STATIC_DIR` wins. Without it the search is: `web/static` beside the
+/// executable's parent (the release layout ships `bin/` and `web/` as siblings,
+/// so a relocated or packaged binary finds its own UI), then the checkout this
+/// binary was compiled in. The compiled-in path is last on purpose: it names the
+/// build machine, so it is useless wherever the package is installed and on a
+/// clean test runner, and making it the primary fallback is what made a locally
+/// built binary exit with "Static files unavailable" on a machine that never had
+/// that checkout.
+fn static_root(configured: Option<PathBuf>) -> PathBuf {
+    if let Some(path) = configured {
+        return path;
+    }
+    let beside_binary = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|bin| bin.join("../web/static")));
+    if let Some(path) = beside_binary {
+        if path.is_dir() {
+            return path;
+        }
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/static")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::resolve_filer;
+    use super::{resolve_filer, static_root};
+    use std::path::PathBuf;
+
+    #[test]
+    fn a_configured_static_root_wins_over_any_guess() {
+        let configured = PathBuf::from("/srv/turtle-shell/web/static");
+        assert_eq!(static_root(Some(configured.clone())), configured);
+    }
+
+    #[test]
+    fn an_unconfigured_static_root_prefers_the_layout_beside_the_binary() {
+        // The executable here lives in target/debug/deps, so `../web/static`
+        // beside its parent does not exist and the checkout is used instead.
+        // When it does exist, it must win: that is the packaged layout.
+        let guessed = static_root(None);
+        assert!(guessed.is_absolute());
+        let beside = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("../web/static");
+        assert_eq!(guessed == beside, beside.is_dir());
+    }
 
     #[test]
     fn storage_reads_as_its_configured_owner_not_whatever_the_process_is() {

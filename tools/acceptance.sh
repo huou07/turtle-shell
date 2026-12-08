@@ -176,13 +176,18 @@ if [ -f "$ROOT/node_modules/@playwright/test/package.json" ] && command -v node 
     printf 'e2e output dir: %s\n' "$TS_E2E_OUTPUT_DIR"
   fi
   run 'Browser journeys (Python backend)' env TS_E2E_BACKEND=python npm run test:e2e
-  if [ -w "$ROOT/target" ] || mkdir -p "$ROOT/target" 2>/dev/null; then
+  # The Rust lane takes its server from TS_E2E_BINARY when the caller has one --
+  # a release binary on the owner's machine, or the published artifact CI
+  # downloaded. Only a caller with neither needs a local `cargo build`.
+  if [ -n "${TS_E2E_BINARY:-}" ] && [ -x "$TS_E2E_BINARY" ]; then
+    run 'Browser journeys (Rust backend)' env TS_E2E_BACKEND=rust npm run test:e2e
+  elif [ -w "$ROOT/target" ] || mkdir -p "$ROOT/target" 2>/dev/null; then
     run 'Rust debug server for browser acceptance' \
       env CARGO_TARGET_DIR="$ROOT/target" cargo build --locked -p ts-server
     run 'Browser journeys (Rust backend)' env TS_E2E_BACKEND=rust npm run test:e2e
   else
-    printf '\nRESULT: UNVERIFIED — Rust browser lane needs a writable %s/target/debug (run.mjs path)\n' "$ROOT"
-    add_not_run 'browser-matrix-rust' "no writable $ROOT/target/debug for tests/e2e/run.mjs"
+    printf '\nRESULT: UNVERIFIED — Rust browser lane needs TS_E2E_BINARY or a writable %s/target/debug\n' "$ROOT"
+    add_not_run 'browser-matrix-rust' "no TS_E2E_BINARY and no writable $ROOT/target/debug for tests/e2e/run.mjs"
   fi
 else
   printf '\nRESULT: UNVERIFIED — browser lanes need node_modules (@playwright/test) and node\n'
