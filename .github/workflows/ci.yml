@@ -56,11 +56,13 @@ jobs:
         run: make lint-python
       - name: Script syntax, launcher behaviour and deploy unit tests
         run: make test-python
+      # No apt step: `make test-package` drives real dpkg in a disposable root
+      # and needs nothing beyond what the runner image already has. Lintian is
+      # only used by tools/release-local.sh, on the owner's host. Installing it
+      # here spent the whole job timeout on a mirror fetch (2026-12-08) and
+      # made a lane that finishes in seconds look like a network failure.
       - name: Package lifecycle fixtures in a disposable dpkg root
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes lintian
-          make test-package
+        run: make test-package
 
   browser-mechanisms:
     name: Browser mechanisms (${{ matrix.backend }})

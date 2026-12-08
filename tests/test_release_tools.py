@@ -108,6 +108,42 @@ class VerifyRelease(unittest.TestCase):
                                   (self.directory / 'SOURCE.txt').read_text(), re.MULTILINE))
 
 
+class CiStaysFastAndToolchainFree(unittest.TestCase):
+    """A mechanism check that installs packages is not a fast mechanism check.
+
+    On 2026-12-08 the Python lane spent its whole 10 minute timeout fetching
+    lintian from a slow mirror and was cancelled; `make test-package` does not
+    use lintian at all, so the install was pure cost.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ci = (ROOT / '.github/workflows/ci.yml').read_text()
+
+    def test_ci_installs_no_packages(self):
+        self.assertNotIn('apt-get install', self.ci)
+        self.assertNotIn('apt-get update', self.ci)
+
+    def test_ci_runs_the_package_lane_directly(self):
+        self.assertIn('make test-package', self.ci)
+
+    def test_lintian_stays_with_the_release_script(self):
+        self.assertNotIn('lintian', self.ci)
+        self.assertIn('lintian', (ROOT / 'tools/release-local.sh').read_text())
+
+    def test_every_ci_job_has_a_timeout(self):
+        import re
+        # Only the lines under `jobs:` are jobs; the trigger block above it has
+        # keys with the same shape.
+        jobs_block = self.ci[self.ci.index('\njobs:\n'):]
+        jobs = re.findall(r'\n  ([a-z0-9-]+):\n(.*?)(?=\n  [a-z0-9-]+:\n|\Z)', jobs_block, re.S)
+        self.assertTrue(jobs, 'no jobs parsed out of ci.yml')
+        for name, body in jobs:
+            with self.subTest(job=name):
+                self.assertIn('timeout-minutes:', body,
+                              f'{name} can hang for the runner default of 6 hours')
+
+
 class HostPrune(unittest.TestCase):
     """Installs and release builds must not grow the host without bound.
 
