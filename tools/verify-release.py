@@ -37,13 +37,6 @@ def fail(message):
     return 1
 
 
-def package(directory):
-    debs = sorted(directory.glob('turtle-shell_*_amd64.deb'))
-    if len(debs) != 1:
-        raise SystemExit(f'FAIL: expected exactly one .deb, found {len(debs)}')
-    return debs[0]
-
-
 def filesystem_listing(deb):
     """Names of every member in the package, read through the tar stream.
 
@@ -69,11 +62,16 @@ def main():
     directory = arguments.directory
 
     missing = [name for name in REQUIRED if not (directory / name).is_file()]
-    deb = package(directory)
+    debs = sorted(directory.glob('turtle-shell_*_amd64.deb'))
+    if not debs:
+        missing.append('turtle-shell_<version>_amd64.deb')
     if not list(directory.glob('turtle-shell_*_amd64.deb.sha256')):
         missing.append('turtle-shell_<version>_amd64.deb.sha256')
     if missing:
         return fail('missing assets: ' + ', '.join(missing))
+    if len(debs) != 1:
+        return fail(f'expected exactly one .deb, found {len(debs)}')
+    deb = debs[0]
 
     report = json.loads((directory / 'report.json').read_text())
     if report.get('status') != 'pass':
