@@ -202,5 +202,10 @@ gh release create "v$VERSION" dist/release/* \
 log 'Released'
 gh release view "v$VERSION" --json tagName,url,assets -q '"\(.tagName)  \(.url)\n\(.assets[].name)"'
 echo
+# The install hint names a real path: extract the package that was just built
+# instead of pointing at a directory this script never creates.
+mkdir -p "$ROOT/dist/install"
+dpkg-deb --raw-extract "dist/release/turtle-shell_${VERSION}_amd64.deb" "$ROOT/dist/install" >/dev/null
 echo "Install on this host with:"
-echo "  BIN=$ROOT/dist/release-extracted/opt/turtle-shell/releases/$VERSION/bin/ts-server REPO=$ROOT deploy/install-single-user.sh"
+echo "  REPO=$ROOT BIN=$ROOT/dist/install/opt/turtle-shell/releases/$VERSION/bin/ts-server \\"
+echo "    bash $ROOT/deploy/install-single-user.sh"
