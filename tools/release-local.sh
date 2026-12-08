@@ -94,8 +94,11 @@ sh tests/rust-smoke.sh "$BINARY" || die 'HTTP smoke failed'
 
 log "Gate: dependency audit and licence artifacts"
 mkdir -p "$ROOT/artifacts/release-audit"
-python3 tools/release-audit.py \
-  --cargo "cargo +$TOOLCHAIN" \
+# RUSTUP_TOOLCHAIN, not a `cargo +toolchain` word pair: release-audit.py execs the
+# cargo path it is given as a single program, and rust-toolchain.toml pins the
+# same version anyway. cargo-audit must exist for this account.
+command -v cargo-audit >/dev/null || die 'cargo-audit is not installed; cargo install cargo-audit --locked'
+RUSTUP_TOOLCHAIN="$TOOLCHAIN" python3 tools/release-audit.py \
   --advisory-db "$ROOT/artifacts/rustsec-advisory-db" \
   --output "$ROOT/artifacts/release-audit" || die 'dependency audit failed'
 
