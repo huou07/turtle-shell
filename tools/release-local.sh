@@ -152,23 +152,34 @@ if [[ $ALLOW_NEWER_GLIBC -ne 1 ]]; then
   fi
 fi
 
-cat > dist/release/RELEASE_NOTES.md <<EOF
-Turtle Shell $VERSION for Linux amd64.
+# Quoted heredoc: backticks and $ in the prose are literal, and the values are
+# substituted afterwards. An unquoted heredoc ran `make check` and `release.yml`
+# as commands and pasted the whole gate log into the notes.
+cat > dist/release/RELEASE_NOTES.md <<'NOTES'
+Turtle Shell @VERSION@ for Linux amd64.
 
-Commit $SHA, built on the owner's Debian host by tools/release-local.sh with the
-pinned Rust $TOOLCHAIN toolchain. This is the same binary the owner runs.
+Commit @SHA@, built on the owner's Debian host by tools/release-local.sh with the
+pinned Rust @TOOLCHAIN@ toolchain. This is the same binary the owner runs.
 
 Verified before publishing: `make check` (Python reference, deploy scripts,
 workspace tests), release build, HTTP boundary smoke, RustSec dependency audit
 with licence inventory, package lifecycle fixtures, two byte-identical package
 builds, and Lintian.
 
-The package declares libc6 >= $FLOOR (built on glibc $(ldd --version | head -1 | awk '{print $NF}')).
+The package declares libc6 >= @FLOOR@ (built on glibc @HOST_GLIBC@).
 The dpkg lifecycle fixtures use isolated synthetic roots; they do not claim a
-full booted-Debian systemd install. Hosted CI keeps only the fast
-fresh-machine mechanism checks; hosted `release.yml` verifies these assets after
+full booted-Debian systemd install. Hosted CI keeps only the fast fresh-machine
+mechanism checks; the hosted `release.yml` verifies these assets after
 publication and rebuilds nothing.
-EOF
+NOTES
+host_glibc=$(ldd --version | head -1 | awk '{print $NF}')
+sed -i \
+  -e "s/@VERSION@/$VERSION/" \
+  -e "s/@SHA@/$SHA/" \
+  -e "s/@TOOLCHAIN@/$TOOLCHAIN/" \
+  -e "s/@FLOOR@/$FLOOR/" \
+  -e "s/@HOST_GLIBC@/$host_glibc/" \
+  dist/release/RELEASE_NOTES.md
 
 (cd dist/release && sha256sum -c "turtle-shell_${VERSION}_amd64.deb.sha256")
 printf '\nArtifact: %s\n' "$(ls -l "dist/release/turtle-shell_${VERSION}_amd64.deb" | awk '{print $5}') bytes"
