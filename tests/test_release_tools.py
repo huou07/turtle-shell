@@ -7,6 +7,7 @@ carry a build path that CI depends on.
 """
 import hashlib
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -105,6 +106,138 @@ class VerifyRelease(unittest.TestCase):
         self.assertNotIn('built_by=release-local.sh', (self.directory / 'SOURCE.txt').read_text())
         self.assertTrue(re.search(r'^source=([0-9a-f]{40})$',
                                   (self.directory / 'SOURCE.txt').read_text(), re.MULTILINE))
+
+
+class CiStaysFastAndToolchainFree(unittest.TestCase):
+    """A mechanism check that installs packages is not a fast mechanism check.
+
+    On 2026-12-08 the Python lane spent its whole 10 minute timeout fetching
+    lintian from a slow mirror and was cancelled; `make test-package` does not
+    use lintian at all, so the install was pure cost.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ci = (ROOT / '.github/workflows/ci.yml').read_text()
+
+    def test_ci_installs_no_packages(self):
+        self.assertNotIn('apt-get install', self.ci)
+        self.assertNotIn('apt-get update', self.ci)
+
+    def test_ci_runs_the_package_lane_directly(self):
+        self.assertIn('make test-package', self.ci)
+
+    def test_the_browser_lane_reuses_the_image_chrome(self):
+        # `playwright install --with-deps chromium` pulls a Chromium plus its
+        # whole apt dependency tree; that step timed out on a slow mirror twice
+        # on 2026-12-08. The fallback must stay, but it must not be the default.
+        self.assertIn('/usr/bin/google-chrome-stable', self.ci)
+        self.assertIn('PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH', self.ci)
+        # The comment above the step explains the problem and names the command,
+        # so match command lines only.
+        install_line = [line for line in self.ci.splitlines()
+                        if 'playwright install' in line and not line.lstrip().startswith('#')]
+        self.assertEqual(len(install_line), 1, 'the download must appear once, as a fallback')
+        self.assertIn('else', self.ci)
+
+    def test_lintian_stays_with_the_release_script(self):
+        self.assertNotIn('lintian', self.ci)
+        self.assertIn('lintian', (ROOT / 'tools/release-local.sh').read_text())
+
+    def test_every_ci_job_has_a_timeout(self):
+        import re
+        # Only the lines under `jobs:` are jobs; the trigger block above it has
+        # keys with the same shape.
+        jobs_block = self.ci[self.ci.index('\njobs:\n'):]
+        jobs = re.findall(r'\n  ([a-z0-9-]+):\n(.*?)(?=\n  [a-z0-9-]+:\n|\Z)', jobs_block, re.S)
+        self.assertTrue(jobs, 'no jobs parsed out of ci.yml')
+        for name, body in jobs:
+            with self.subTest(job=name):
+                self.assertIn('timeout-minutes:', body,
+                              f'{name} can hang for the runner default of 6 hours')
+
+
+class HostPrune(unittest.TestCase):
+    """Installs and release builds must not grow the host without bound.
+
+    By 2026-12-08 the install root held 99 release trees (1.1 GB) and only the
+    one `current` resolved to was ever executed, and each release build left an
+    extracted package plus a fetched advisory database behind.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.script = (ROOT / 'tools/prune-host-state.sh').read_text()
+
+    def test_the_script_keeps_what_current_resolves_to(self):
+        self.assertIn('readlink -f "$INSTALL/current"', self.script)
+        # A release is kept by resolved path, not by name: `current` is a
+        # symlink and a name comparison would drop the tree that is running.
+        self.assertIn('$path == "$current"', self.script)
+
+    def test_it_refuses_to_run_during_an_install(self):
+        self.assertIn("install-single-user", self.script)
+        self.assertIn('exit 1', self.script)
+
+    def test_it_can_be_dry_run(self):
+        self.assertIn('--dry-run', self.script)
+
+    def test_the_installer_prunes_after_installing(self):
+        installer = (ROOT / 'deploy/install-single-user.sh').read_text()
+        self.assertIn('tools/prune-host-state.sh', installer)
+        # Pruning must not run before the copies it could delete.
+        self.assertGreater(installer.index('Pruning old release trees'),
+                           installer.index('ln -sfn "$RELEASE" "$INSTALL/current"'))
+
+    def test_it_removes_the_build_residue(self):
+        for fragment in ('dist/install', 'dist/local-first', 'artifacts/release-audit',
+                         'artifacts/rustsec-advisory-db', 'target/debug/incremental'):
+            with self.subTest(fragment=fragment):
+                self.assertIn(fragment, self.script)
+
+    def test_make_exposes_it(self):
+        makefile = (ROOT / 'Makefile').read_text()
+        self.assertIn('prune:', makefile)
+        self.assertIn('tools/prune-host-state.sh', makefile)
+
+    def test_dry_run_deletes_nothing(self):
+        # Run it against a throwaway install root with the real script.
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            releases = pathlib.Path(tmp) / 'releases'
+            for name in ('20260101-000000', '20260102-000000', '20260103-000000',
+                         '20260104-000000', '20260105-000000'):
+                (releases / name).mkdir(parents=True)
+            current = releases / '20260101-000000'
+            (pathlib.Path(tmp) / 'current').symlink_to(current)
+            env = dict(os.environ, HOME=tmp, TURTLE_SHELL_INSTALL=tmp)
+            result = subprocess.run(['bash', str(ROOT / 'tools/prune-host-state.sh'),
+                                     '--dry-run', '--keep', '1', '--keep-tmp'],
+                                    capture_output=True, text=True, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # The oldest tree is `current`, so it survives despite its age.
+            self.assertTrue(current.is_dir(), 'dry-run or current-keep removed a live release')
+            self.assertEqual(len(list(releases.iterdir())), 5, 'dry run deleted a directory')
+
+    def test_a_real_run_keeps_current_and_the_newest(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            releases = pathlib.Path(tmp) / 'releases'
+            for name in ('20260101-000000', '20260102-000000', '20260103-000000',
+                         '20260104-000000', '20260105-000000'):
+                (releases / name).mkdir(parents=True)
+            current = releases / '20260102-000000'
+            (pathlib.Path(tmp) / 'current').symlink_to(current)
+            env = dict(os.environ, HOME=tmp, TURTLE_SHELL_INSTALL=tmp)
+            result = subprocess.run(['bash', str(ROOT / 'tools/prune-host-state.sh'),
+                                     '--keep', '1', '--keep-tmp'],
+                                    capture_output=True, text=True, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            survivors = sorted(p.name for p in releases.iterdir())
+            self.assertIn('20260102-000000', survivors, 'the running release was removed')
+            self.assertIn('20260105-000000', survivors, 'the newest release was removed')
+            self.assertNotIn('20260101-000000', survivors)
+            self.assertNotIn('20260103-000000', survivors)
 
 
 class BuildStampContract(unittest.TestCase):

@@ -333,6 +333,13 @@ sudo install -m 0644 "$REPO/deploy/systemd/turtle-shell-wg-status.timer" /etc/sy
 sudo systemctl daemon-reload
 sudo systemctl enable --now turtle-shell-power.timer turtle-shell-gpu.timer turtle-shell-wg-status.timer >/dev/null
 
+# Every run leaves a complete release tree behind and only `current` is ever
+# executed, so without this the install root grows by 13 MB per upgrade (99
+# trees, 1.1 GB, by 2026-12-08). The prune keeps `current` and the newest few,
+# which is exactly what a rollback needs.
+log "Pruning old release trees"
+TURTLE_SHELL_INSTALL=$INSTALL "$REPO/tools/prune-host-state.sh" --keep-tmp >/dev/null || true
+
 log "Done"
 echo "State:   $STATE"
 echo "Config:  $CONFIG"

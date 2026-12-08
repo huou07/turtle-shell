@@ -1,4 +1,4 @@
-.PHONY: run check lint-python test-python test-package lint-rust test-rust build-release acceptance release
+.PHONY: run check lint-python test-python test-package lint-rust test-rust build-release acceptance release prune
 
 # The Rust lanes need a writable target directory and a usable cargo cache, and
 # the Python lanes need somewhere to write bytecode caches. The Hub verify gate may
@@ -59,3 +59,10 @@ acceptance:
 release:
 	@test -n "$(VERSION)" || { echo 'usage: make release VERSION=0.3.21 [DRY=1]' >&2; exit 2; }
 	tools/release-local.sh $(VERSION) $(if $(filter 1,$(DRY)),--dry-run,)
+
+# Reclaim what installs and release builds leave behind: all but the newest few
+# release trees under the install root, the extracted packages, the per-run audit
+# output and the fetched advisory database. Nothing a running service reads is
+# removed — `current` is resolved first and always kept.
+prune:
+	tools/prune-host-state.sh$(if $(DRY), --dry-run,)
