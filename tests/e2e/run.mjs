@@ -63,7 +63,12 @@ try {
     TS_E2E_APP_PORT: String(appPort),
   });
   const rust = process.env.TS_E2E_BACKEND === 'rust';
-  const command = rust ? join(root, 'target/debug/ts-server') : (process.env.PYTHON || 'python3');
+  // TS_E2E_BINARY lets the caller point the Rust lane at an already-built
+  // server -- a release binary on the owner's machine, or the artifact CI
+  // built in one job and handed to another. The default keeps the historical
+  // `cargo build` layout so a plain checkout needs no extra variable.
+  const binary = process.env.TS_E2E_BINARY || join(root, 'target/debug/ts-server');
+  const command = rust ? binary : (process.env.PYTHON || 'python3');
   const args = rust ? [] : [join(root, 'web/app.py')];
   const dashboard = start(command, args, {
     ...process.env,

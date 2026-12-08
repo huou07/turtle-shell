@@ -1306,6 +1306,44 @@ it. Measured live: cursor alternates `rgb(164, 206, 120)` ↔ transparent on the
 250 px selection block paints `rgb(63, 107, 44)`; the toolbar stays inside the
 shell at both 1440×900 and 390×844.
 
+## Local release lane, 2026-12-08 — implemented
+
+Owner decision: releases are built and published from this Debian host from now
+on. CI stops being a build lane and keeps only a fast fresh-machine mechanisms
+check. The reason is identity, not speed: the artifact the owner runs should be
+the artifact that was compiled here, and a second build path only creates a
+second set of bytes to explain.
+
+- `tools/release-local.sh VERSION` is the release. It refuses a dirty tree or a
+  non-`main` branch, runs `make check`, compiles with the pinned toolchain,
+  smokes the HTTP boundary, audits the locked graph with
+  `tools/release-audit.py`, runs the package-lifecycle fixtures, builds the
+  `.deb` twice and compares the bytes, runs Lintian, writes honest notes, then
+  tags and publishes. `--dry-run` stops before the tag.
+- `tools/verify-release.py` is the independent check of a published or local
+  asset set: completeness, package checksum, an audit `status: pass` bound to
+  this `Cargo.lock`, tag/version agreement, the dashboard UI inside the package,
+  and a `SOURCE.txt` naming a full commit and the local build path. It rebuilds
+  nothing.
+- `.github/workflows/ci.yml` no longer installs a toolchain or compiles
+  anything: `framework`, `python-mechanisms`, `browser-mechanisms` and
+  `secret-scan`, with the aggregate still named `release-gate` because the
+  `main-safety` ruleset requires that status context. `make` gained the split
+  `lint-python`, `test-python`, `test-package`, `lint-rust`, `test-rust`,
+  `build-release` and `release` targets so CI calls exactly the lanes that need
+  no compiler.
+- The Rust browser lane takes `TS_E2E_BINARY`, so it can run the published
+  `.deb` binary on a clean runner instead of `cargo build`. With no published
+  artifact the lane reports UNVERIFIED rather than passing on a fake build.
+- `.github/workflows/release.yml` became a guard: it downloads the published
+  assets and runs the verifier. A tag can no longer publish bytes that CI built,
+  because CI does not build.
+- Accepted cost: the `.deb` now declares the libc floor of the build host.
+  Debian trixie produces `libc6 (>= 2.39)`, so
+  `tools/release-local.sh` compares the floor with the previous release and
+  refuses to raise it unless `--allow-newer-glibc` is passed. 0.3.20 already
+  shipped `2.39`, so this release does not narrow compatibility further.
+
 ## DSH reachability and the IME preedit, 2026-12-08 — implemented
 
 Owner report after the 0.3.20 install: the harness could no longer be opened

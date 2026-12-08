@@ -22,29 +22,49 @@ uses the actual Debian host over SSH and its installed Turtle Shell. Do not crea
 VM for this live task. Source/CI evidence and live Debian evidence are reported
 separately.
 
-Current CI: framework structure/routing guard, legacy make check, locked Rust
-format/Clippy/test/release/HTTP smoke, a redacted change-set secret scan, and
-separate Python/Rust browser lanes. Tagging `vX.Y.Z` invokes
-[the release workflow](../.github/workflows/release.yml), which reruns those
-gates on the exact tag, audits the locked dependency graph, builds the `.deb`
-twice on a fresh Ubuntu 24.04 runner, checks matching hashes, Lintian and package
-lifecycle fixtures, then publishes the package, checksum, SBOM, license
-inventory/notices, audit report and source identity. The workflow also accepts
-`workflow_dispatch`: a manual run at a branch executes the same gates, audit,
-build and Lintian steps, but derives a synthetic non-tag version, uploads the
-package as a run artifact and skips the `publish` job, so a dispatch cannot create
-a GitHub release or publish a version. The synthetic dpkg lifecycle lane is not a
-full Debian systemd VM installation test.
+## Where the artifact is built (owner decision, 2026-12-08)
+
+The release artifact is built **on this Debian host**, not on a hosted runner.
+`tools/release-local.sh VERSION` runs the gates, compiles with the pinned
+toolchain, audits the locked graph, builds the `.deb` twice, compares the two
+builds, runs Lintian and publishes the assets. The binary that ships is therefore
+the same bytes the owner installs and runs — a second build path would only
+produce a second artifact to explain.
+
+Hosted CI keeps only the **fresh-machine mechanisms check**: no Rust toolchain, no
+`cargo`, no package build, no publication. It proves a clean checkout still works
+from zero — framework structure, the Python reference and deploy scripts, the
+launcher and package-lifecycle fixtures (which build their fixture `.deb` from
+`/bin/true`), the browser journeys, and the redacted change-set secret scan. The
+Rust browser lane downloads the published `.deb` from the latest release and runs
+the journeys against that binary, so the lane still exercises shipped behavior
+without compiling here; with no published artifact it stays UNVERIFIED rather
+than passing on a fake build. The aggregate job is still named `release-gate`
+because the `main-safety` branch ruleset requires that exact status context.
+
+`v*` tags invoke [the release guard](../.github/workflows/release.yml), which
+builds nothing and verifies what was published: the complete asset set, the
+package checksum, an audit `status: pass` bound to this `Cargo.lock`, the package
+version matching the tag, the dashboard UI inside the package, and a `SOURCE.txt`
+naming a full commit plus the local build path. `tools/verify-release.py` is the
+same check runnable by hand against a local `dist/release`.
+
+Consequences to state honestly: the `.deb` declares the libc floor of the host it
+was built on (Debian trixie → glibc 2.39+ symbols, where the previous hosted
+bookworm artifact required 2.36), and `tools/release-local.sh` refuses to publish
+above 2.36 unless `--allow-newer-glibc` says otherwise. The synthetic dpkg
+lifecycle lane is not a full booted-Debian systemd installation test.
 
 ## CI job coverage (added 2026-10-17)
 
 | Job | What it actually runs | Limit |
 | --- | --- | --- |
 | `framework` | `tools/check-framework.py`, including the documentation-index gate | none known |
-| `checks` | `make check`, Rust format, Clippy, workspace tests, release build, HTTP smoke | none known |
-| `browser` | `make acceptance` for the python and rust backends | intercepted APIs; not real-backend parity. The rust lane runs `ux`, `product`, `rust-static` and `pwa` only: **Rust dashboard journeys are UNVERIFIED** because `dashboard.spec.mjs` never stubs the owner session and the Rust server requires PAM sign-in for the app registry it mutates (re-measured 2026-12-02 with `TS_E2E_BACKEND=rust`: 38 passed, and `dashboard.spec.mjs` alone still stops at the "Owner sign in" dialog). `pwa.spec.mjs` is Rust-only because the worker, the manifest type and the compression contract are decided by the server that ships; it stubs `/api/**`, so it needs neither PAM nor real telemetry. The offline reload it drives is a real `context.setOffline(true)` navigation, and the compression assertion reads the raw socket because Playwright decodes bodies. The former `#sidebar [data-route="system"]` failure is gone with the System route. |
-| `package-lifecycle` | cargo-audit via `tools/release-audit.py`, `tests/package` unit tests, `tests/package-lifecycle.sh` (install, upgrade, corrupt-upgrade rollback, rollback, remove, purge in a disposable dpkg root), two identical `tools/build-deb.sh` builds compared by hash, Lintian. The fixture also asserts that the dashboard UI is **inside the artifact**: eleven `web/static` files are checked both in the built archive (`dpkg-deb --fsys-tarfile` + `tar -tf`) and in the installed root, and the packaged `dashboard.env` must set `STATIC_DIR=/opt/turtle-shell/current/web/static`. Until 2026-12-04 the package did bundle `web/static` but nothing checked it, so a build that dropped the files would have shipped a service answering no page. | synthetic dpkg root, not a booted Debian systemd host. The UI check proves the files exist in the package, not that the packaged service serves them — that needs the real host. |
-| `native-isolation` | `tests/native/product.py` and `files.py` as root with synthetic owner/service identities | single-user only: no worker identities, no ACL policy and no broker lane exist any more; `workers.py` and `broker.py` went with the worker arrangement, `guard.py` with the detection removal on 2026-12-01 |
+| `python-mechanisms` | `make lint-python`, `make test-python`, `make test-package` (the dpkg lifecycle fixtures build their package from `/bin/true`, so no toolchain is needed) | no Rust coverage by design; the Rust lanes run on the owner's host |
+| `browser-mechanisms` | `make acceptance` for the python and rust backends; the rust lane uses `TS_E2E_BINARY` pointed at the published `.deb` binary | with no published release the rust lane is UNVERIFIED. intercepted APIs; not real-backend parity. The rust lane runs `ux`, `product`, `rust-static` and `pwa` only: **Rust dashboard journeys are UNVERIFIED** because `dashboard.spec.mjs` never stubs the owner session and the Rust server requires PAM sign-in for the app registry it mutates (re-measured 2026-12-02 with `TS_E2E_BACKEND=rust`: 38 passed, and `dashboard.spec.mjs` alone still stops at the "Owner sign in" dialog). `pwa.spec.mjs` is Rust-only because the worker, the manifest type and the compression contract are decided by the server that ships; it stubs `/api/**`, so it needs neither PAM nor real telemetry. The offline reload it drives is a real `context.setOffline(true)` navigation, and the compression assertion reads the raw socket because Playwright decodes bodies. The former `#sidebar [data-route="system"]` failure is gone with the System route. |
+| `release-guard` | `tools/verify-release.py` over the published assets plus an independent `sha256sum -c` | verifies the artifact, never rebuilds it |
+| `package-lifecycle` (moved to the host lane, `tools/release-local.sh`) | cargo-audit via `tools/release-audit.py`, `tests/package` unit tests, `tests/package-lifecycle.sh` (install, upgrade, corrupt-upgrade rollback, rollback, remove, purge in a disposable dpkg root), two identical `tools/build-deb.sh` builds compared by hash, Lintian. The fixture also asserts that the dashboard UI is **inside the artifact**: eleven `web/static` files are checked both in the built archive (`dpkg-deb --fsys-tarfile` + `tar -tf`) and in the installed root, and the packaged `dashboard.env` must set `STATIC_DIR=/opt/turtle-shell/current/web/static`. Until 2026-12-04 the package did bundle `web/static` but nothing checked it, so a build that dropped the files would have shipped a service answering no page. | synthetic dpkg root, not a booted Debian systemd host. The UI check proves the files exist in the package, not that the packaged service serves them — that needs the real host. |
+| `native-isolation` (no longer a CI job) | `tests/native/product.py` and `files.py` as root with synthetic owner/service identities; run by hand on the owner host | single-user only: no worker identities, no ACL policy and no broker lane exist any more; `workers.py` and `broker.py` went with the worker arrangement, `guard.py` with the detection removal on 2026-12-01 |
 | `secret-scan` | pinned Gitleaks 8.30.1 with the shipped ruleset, redacted, over the commit range under review | the range, not the whole tree: a whole-tree scan reports the repository's synthetic test fixtures and any local lab cache, so whole-tree enforcement needs an owner decision |
 
 Hosted execution, checked 2026-10-18:

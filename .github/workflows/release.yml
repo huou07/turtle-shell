@@ -1,123 +1,60 @@
-name: Release
+name: Release guard
 
+# Releases are built and published from the owner's Debian host by
+# tools/release-local.sh. This workflow is a GUARD on that process: it runs when
+# a `v*` tag appears (or when dispatched with a tag), downloads the published
+# assets and verifies they are internally consistent. It fails loudly when a
+# release was published without its audit artifacts, checksum, SBOM or UI.
+#
+# It deliberately builds nothing. A second build path would produce a second set
+# of bytes and force everyone to explain which one runs; the honest artifact is
+# the one compiled and installed on the host. See docs/VALIDATION.md.
 on:
   push:
     tags:
       - 'v*'
-  # A manual dispatch at a branch exercises the gate, audit, build and Lintian
-  # steps without publishing: the publish job below is gated on a tag ref, and a
-  # dispatch stamps a synthetic non-release version.
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to verify (e.g. v0.3.21)
+        required: true
 
 permissions:
   contents: read
 
 jobs:
-  gates:
-    uses: ./.github/workflows/ci.yml
-
-  package:
-    needs: gates
+  verify-published:
+    name: Verify the published release assets
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    outputs:
-      version: ${{ steps.version.outputs.version }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - name: Resolve the package version
-        id: version
+      - name: Resolve the tag under verification
+        id: tag
         run: |
           set -euo pipefail
           if [ "$GITHUB_REF_TYPE" = tag ]; then
-            version="${GITHUB_REF_NAME#v}"
+            echo "name=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
           else
-            # Non-tag manual dispatch: never a publishable release version.
-            version="0.0.0-dispatch.$(git rev-parse --short=12 HEAD)"
+            echo "name=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
           fi
-          case "$version" in *[!0-9A-Za-z.+~:-]*|'') echo "Invalid Debian version: $version" >&2; exit 2;; esac
-          dpkg --validate-version "$version"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          printf 'resolved package version: %s\n' "$version"
-      - name: Install pinned Rust toolchain
-        run: rustup toolchain install 1.90.0 --profile minimal --component rustfmt --component clippy
-      - name: Install cargo-audit
-        run: cargo +stable install cargo-audit --locked
-      - name: Audit locked dependencies and generate release notices
-        run: |
-          mkdir -p "$RUNNER_TEMP/rustsec-advisory-db"
-          python3 tools/release-audit.py --advisory-db "$RUNNER_TEMP/rustsec-advisory-db" --output artifacts/release-audit
-      - name: Build release binary
-        run: cargo +1.90.0 build --workspace --release --locked
-      - name: Test package lifecycle on the fresh runner
-        run: |
-          python3 -m unittest discover -s tests/package
-          sh tests/package-lifecycle.sh
-      - name: Install Debian package linter
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes lintian
-      - name: Build the versioned Debian package twice
-        shell: bash
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          epoch=$(git show -s --format=%ct HEAD)
-          SOURCE_DATE_EPOCH="$epoch" tools/build-deb.sh "$VERSION" target/release/ts-server dist/first
-          SOURCE_DATE_EPOCH="$epoch" tools/build-deb.sh "$VERSION" target/release/ts-server dist/repeat
-          cmp "dist/first/turtle-shell_${VERSION}_amd64.deb" "dist/repeat/turtle-shell_${VERSION}_amd64.deb"
-          mkdir -p dist/release
-          cp dist/first/* dist/release/
-          cp artifacts/release-audit/{report.json,sbom.cdx.json,licenses.json,THIRD_PARTY_LICENSES.txt} dist/release/
-          printf 'source=%s\nref=%s\n' "$(git rev-parse HEAD)" "$GITHUB_REF" > dist/release/SOURCE.txt
-          (cd dist/release && sha256sum -c "turtle-shell_${VERSION}_amd64.deb.sha256")
-          lintian --fail-on error "dist/release/turtle-shell_${VERSION}_amd64.deb"
-          dpkg-deb --info "dist/release/turtle-shell_${VERSION}_amd64.deb"
-          if [ "$GITHUB_REF_TYPE" = tag ]; then
-            release_line="Tag ${GITHUB_REF_NAME} on ${GITHUB_REPOSITORY}@${GITHUB_SHA}; this artifact is the release candidate for that tag."
-          else
-            release_line="Manual workflow_dispatch at ${GITHUB_REF} (${GITHUB_SHA}); this artifact is a build-gate exercise and was NOT published."
-          fi
-          cat > dist/release/RELEASE_NOTES.md <<EOF
-          Turtle Shell ${VERSION} for Linux amd64.
-
-          ${release_line}
-          Built twice on a fresh Ubuntu 24.04 GitHub-hosted runner; package hashes matched.
-          Required CI, dependency audit, package lifecycle fixtures and Lintian passed.
-
-          The lifecycle checks use isolated synthetic dpkg roots. They do not claim a full Debian systemd VM install or arbitrary-host isolation acceptance. See the repository validation contract for scope.
-          EOF
-      - name: Upload release package and provenance
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: ts-release-${{ steps.version.outputs.version }}
-          path: dist/release/
-          if-no-files-found: error
-          retention-days: 30
-
-  # Publication is tag-only by construction: a workflow_dispatch at a branch can
-  # never reach this job, so it cannot create a GitHub release or publish a version.
-  publish:
-    needs: package
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: ts-release-${{ needs.package.outputs.version }}
-          path: dist/release
-      - name: Publish GitHub release
+      - name: Download the published assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/release/* \
-            --verify-tag \
-            --title "Turtle Shell ${GITHUB_REF_NAME#v}" \
-            --notes-file dist/release/RELEASE_NOTES.md
+          set -euo pipefail
+          mkdir -p dist/published
+          gh release download "${{ steps.tag.outputs.name }}" \
+            --repo "$GITHUB_REPOSITORY" --dir dist/published
+          ls -l dist/published
+      - name: Verify the release set, checksum, audit, UI and source identity
+        run: |
+          set -euo pipefail
+          python3 tools/verify-release.py dist/published "${{ steps.tag.outputs.name }}"
+      - name: Verify the package checksum independently
+        run: |
+          set -euo pipefail
+          cd dist/published
+          sha256sum -c ./*.deb.sha256
