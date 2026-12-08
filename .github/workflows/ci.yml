@@ -92,8 +92,21 @@ jobs:
           cache: npm
       - name: Install locked browser test dependencies
         run: npm ci --ignore-scripts
-      - name: Install Chromium on the disposable runner
-        run: npx --no-install playwright install --with-deps chromium
+      # The runner image already ships Google Chrome, and `playwright install
+      # --with-deps` fetches a matching Chromium plus its apt dependencies. That
+      # apt step is the slowest and least reliable part of this lane: on
+      # 2026-12-08 both browser jobs spent 10+ minutes on a slow Ubuntu mirror
+      # and were cancelled. Use the browser already present, and only fall back
+      # to the Playwright download when the image has no Chrome.
+      - name: Select the browser the runner already has
+        run: |
+          if [ -x /usr/bin/google-chrome-stable ]; then
+            echo 'PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/google-chrome-stable' >> "$GITHUB_ENV"
+            echo 'Using the runner image Chrome at /usr/bin/google-chrome-stable'
+          else
+            echo 'No image Chrome; downloading Playwright Chromium'
+            npx --no-install playwright install --with-deps chromium
+          fi
       - name: Fetch the published binary for the Rust lane
         if: matrix.backend == 'rust'
         run: |

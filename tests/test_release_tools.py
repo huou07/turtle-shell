@@ -127,6 +127,19 @@ class CiStaysFastAndToolchainFree(unittest.TestCase):
     def test_ci_runs_the_package_lane_directly(self):
         self.assertIn('make test-package', self.ci)
 
+    def test_the_browser_lane_reuses_the_image_chrome(self):
+        # `playwright install --with-deps chromium` pulls a Chromium plus its
+        # whole apt dependency tree; that step timed out on a slow mirror twice
+        # on 2026-12-08. The fallback must stay, but it must not be the default.
+        self.assertIn('/usr/bin/google-chrome-stable', self.ci)
+        self.assertIn('PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH', self.ci)
+        # The comment above the step explains the problem and names the command,
+        # so match command lines only.
+        install_line = [line for line in self.ci.splitlines()
+                        if 'playwright install' in line and not line.lstrip().startswith('#')]
+        self.assertEqual(len(install_line), 1, 'the download must appear once, as a fallback')
+        self.assertIn('else', self.ci)
+
     def test_lintian_stays_with_the_release_script(self):
         self.assertNotIn('lintian', self.ci)
         self.assertIn('lintian', (ROOT / 'tools/release-local.sh').read_text())
