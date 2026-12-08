@@ -21,7 +21,11 @@ RELEASE=$INSTALL/releases/$STAMP
 # Packaged (system) units: current names plus the pre-rename ts-* names that an
 # existing host still carries, plus the even older per-owner user units.
 OLD_UNITS="/usr/lib/systemd/system/turtle-shell-helper.service /usr/lib/systemd/system/dsh.service /usr/lib/systemd/system/opencode-web.service /usr/lib/systemd/system/turtle-shell.service /usr/lib/systemd/system/ts-helper.service /usr/lib/systemd/system/ts-dsh.service /usr/lib/systemd/system/ts-opencode.service"
-OLD_USER_UNITS="dsh.service opencode-web.service ts-helper.service ts-dsh.service ts-opencode.service"
+# Only the pre-rename names are retired. `dsh.service` and `opencode-web.service`
+# are the units this script writes, so they are rewritten in place and never
+# stopped here: a running harness outlives an upgrade. The owner asked explicitly
+# that installing must not take DeepSeek Harness down.
+OLD_USER_UNITS="ts-helper.service ts-dsh.service ts-opencode.service"
 
 log() { printf '\n== %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -130,6 +134,10 @@ for unit in $OLD_USER_UNITS; do
   systemctl --user disable --now "$unit" >/dev/null 2>&1 || true
   rm -f "$UNITS/$unit"
 done
+# Rewrite dsh.service and opencode-web.service without touching a live process:
+# dropping the stale file keeps a renamed ExecStart from loading, but the units
+# are re-created below and only started when their port is free.
+rm -f "$UNITS/dsh.service" "$UNITS/opencode-web.service"
 
 log "Writing user units"
 # turtle-shell-helper.service is WantedBy=default.target. Ordering it After=
@@ -220,8 +228,11 @@ done
 
 rollback() {
   log "Rolling back to the packaged services"
-  systemctl --user disable --now turtle-shell.service dsh.service opencode-web.service turtle-shell-helper.service >/dev/null 2>&1 || true
-  sudo systemctl enable --now turtle-shell.service dsh.service opencode-web.service turtle-shell-helper.service >/dev/null 2>&1 || true
+  # Only the two units this run started are stopped. A harness that was already
+  # serving before the cutover is left alone, because taking it down is the one
+  # thing the owner ruled out.
+  systemctl --user disable --now turtle-shell.service turtle-shell-helper.service >/dev/null 2>&1 || true
+  sudo systemctl enable --now turtle-shell.service turtle-shell-helper.service >/dev/null 2>&1 || true
   exit 1
 }
 
@@ -237,12 +248,31 @@ sudo find "$HOME_DIR" -xdev \
 log "Removing legacy ACLs (this takes a minute)"
 sudo setfacl -Rb "$HOME_DIR"
 
+# A port that is already served belongs to a process this script did not start
+# and must not replace. `dsh.service` is inactive on a host whose harness was
+# launched by hand or by the dashboard launcher, and starting it would fail with
+# EADDRINUSE and, worse, invite a restart loop against the live one.
+port_busy() {
+  (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+}
+
 log "Starting the single-user stack"
 systemctl --user daemon-reload
 systemctl --user enable turtle-shell-helper.service turtle-shell.service dsh.service opencode-web.service
 systemctl --user start turtle-shell-helper.service
 sleep 1
-systemctl --user start turtle-shell.service dsh.service opencode-web.service
+systemctl --user start turtle-shell.service
+for pair in 3080:dsh.service 4097:opencode-web.service; do
+  port=${pair%%:*}
+  unit=${pair#*:}
+  if port_busy "$port"; then
+    # Do not stop it either: `systemctl stop` on a unit that happens to own the
+    # live process is exactly the outage this branch exists to prevent.
+    printf 'port %s is already served; leaving %s untouched (enabled only)\n' "$port" "$unit"
+  else
+    systemctl --user restart "$unit" >/dev/null 2>&1 || systemctl --user start "$unit" >/dev/null 2>&1 || true
+  fi
+done
 
 log "Verifying health"
 for i in $(seq 1 30); do

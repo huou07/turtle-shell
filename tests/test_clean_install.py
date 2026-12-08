@@ -145,6 +145,29 @@ class CleanInstallTests(unittest.TestCase):
         # password the owner never has to type.
         self.assertIn("sudo -n true 2>/dev/null || sudo -v", installer)
 
+    def test_single_user_installer_never_stops_a_running_harness(self):
+        # The owner ruled out taking DeepSeek Harness down during an upgrade. The
+        # old script ran `systemctl --user disable --now dsh.service
+        # opencode-web.service` before rewriting those units, which stopped the
+        # live harness every time the installer ran.
+        installer = (ROOT / "deploy/install-single-user.sh").read_text()
+        self.assertNotIn(
+            'OLD_USER_UNITS="dsh.service opencode-web.service',
+            installer,
+            "dsh.service and opencode-web.service are the units this script writes; "
+            "retiring them as pre-rename leftovers stops the live harness",
+        )
+        self.assertNotIn(
+            'systemctl --user start turtle-shell.service dsh.service opencode-web.service',
+            installer,
+        )
+        # A port that is already served is left alone, and the rollback path only
+        # touches the two units this run started.
+        self.assertIn('port_busy', installer)
+        rollback = installer[installer.index('rollback() {'):installer.index('log "Stopping packaged services"')]
+        self.assertNotIn('dsh.service', rollback)
+        self.assertNotIn('opencode-web.service', rollback)
+
     def test_dsh_launcher_stops_child_and_exits_nonzero_when_handoff_fails(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
