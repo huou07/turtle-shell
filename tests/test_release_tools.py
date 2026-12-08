@@ -178,7 +178,7 @@ class HostPrune(unittest.TestCase):
 
     def test_it_removes_the_build_residue(self):
         for fragment in ('dist/install', 'dist/local-first', 'artifacts/release-audit',
-                         'artifacts/rustsec-advisory-db'):
+                         'artifacts/rustsec-advisory-db', 'target/debug/incremental'):
             with self.subTest(fragment=fragment):
                 self.assertIn(fragment, self.script)
 

@@ -117,6 +117,13 @@ if [[ -e $ROOT/artifacts/rustsec-advisory-db ]]; then
   remove "$ROOT/artifacts/rustsec-advisory-db"
 fi
 
+# The incremental half of the Rust target directory is rebuilt from scratch by
+# the next edit anyway; keeping it between the long gaps in this project only
+# spends disk (112 MB of a 857 MB target here). Dependencies stay cached.
+if [[ -d $ROOT/target/debug/incremental ]]; then
+  remove "$ROOT/target/debug/incremental"
+fi
+
 if [[ $KEEP_TMP = 0 ]]; then
   # Release runs extract packages into /tmp and stage the binary for a native
   # check under /var/tmp; both are 100+ MB per run and neither is referenced
