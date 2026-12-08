@@ -45,13 +45,19 @@ def package(directory):
 
 
 def filesystem_listing(deb):
+    """Names of every member in the package, read through the tar stream.
+
+    The archive holds binary payloads, so the pipe is fed and drained as bytes;
+    decoding it as text fails on the first non-UTF-8 file (the binary itself).
+    """
     listing = subprocess.run(
         ['dpkg-deb', '--fsys-tarfile', str(deb)],
-        check=True, capture_output=True, text=True,
+        check=True, capture_output=True,
     ).stdout
-    return subprocess.run(
-        ['tar', '-tf', '-'], input=listing, check=True, capture_output=True, text=True,
-    ).stdout.splitlines()
+    names = subprocess.run(
+        ['tar', '-tf', '-'], input=listing, check=True, capture_output=True,
+    ).stdout
+    return names.decode('utf-8', 'replace').splitlines()
 
 
 def main():
