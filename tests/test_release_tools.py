@@ -182,6 +182,13 @@ class HostPrune(unittest.TestCase):
     def test_it_can_be_dry_run(self):
         self.assertIn('--dry-run', self.script)
 
+    def test_deep_prune_drops_the_dependency_cache_only_when_asked(self):
+        # The dependency cache is a full rebuild to recover, so it must never be
+        # part of an ordinary run.
+        self.assertIn('--deep', self.script)
+        body = self.script[self.script.index('if [[ $DEEP = 1'):]
+        self.assertIn('remove "$ROOT/target"', body)
+
     def test_the_installer_prunes_after_installing(self):
         installer = (ROOT / 'deploy/install-single-user.sh').read_text()
         self.assertIn('tools/prune-host-state.sh', installer)

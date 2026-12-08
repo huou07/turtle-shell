@@ -64,5 +64,8 @@ release:
 # release trees under the install root, the extracted packages, the per-run audit
 # output and the fetched advisory database. Nothing a running service reads is
 # removed — `current` is resolved first and always kept.
+#
+# DEEP=1 also drops the Rust dependency cache (745 MB here), at the cost of a
+# full rebuild the next time. DRY=1 lists without deleting.
 prune:
-	tools/prune-host-state.sh$(if $(DRY), --dry-run,)
+	tools/prune-host-state.sh$(if $(DRY), --dry-run,)$(if $(DEEP), --deep,)

@@ -21,6 +21,7 @@ RELEASES=$INSTALL/releases
 KEEP=3
 DRY=0
 KEEP_TMP=0
+DEEP=0
 
 log() { printf '\n== %s\n' "$*"; }
 say() { printf '   %s\n' "$*"; }
@@ -30,7 +31,8 @@ while [[ $# -gt 0 ]]; do
     --dry-run) DRY=1 ;;
     --keep) KEEP=${2:?--keep needs a count}; shift ;;
     --keep-tmp) KEEP_TMP=1 ;;
-    *) printf 'usage: %s [--dry-run] [--keep N] [--keep-tmp]\n' "$0" >&2; exit 2 ;;
+    --deep) DEEP=1 ;;
+    *) printf 'usage: %s [--dry-run] [--keep N] [--keep-tmp] [--deep]\n' "$0" >&2; exit 2 ;;
   esac
   shift
 done
@@ -119,9 +121,15 @@ fi
 
 # The incremental half of the Rust target directory is rebuilt from scratch by
 # the next edit anyway; keeping it between the long gaps in this project only
-# spends disk (112 MB of a 857 MB target here). Dependencies stay cached.
+# spends disk (112 MB of a 857 MB target here). Dependencies stay cached, since
+# dropping those turns the next `make check` into a full from-scratch build.
 if [[ -d $ROOT/target/debug/incremental ]]; then
   remove "$ROOT/target/debug/incremental"
+fi
+if [[ $DEEP = 1 && -d $ROOT/target ]]; then
+  # --deep drops the dependency cache too: the largest single saving, at the
+  # cost of a full rebuild next time.
+  remove "$ROOT/target"
 fi
 
 if [[ $KEEP_TMP = 0 ]]; then
