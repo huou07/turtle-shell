@@ -95,6 +95,11 @@ try {
     APPS_FILE: registry,
     TS_STATE_DIR: join(temp, 'owner-state'),
     TS_HELPER_SOCKET: join(temp, 'fixture-no-helper.sock'),
+    // A server binary compiled elsewhere falls back to the STATIC_DIR baked in
+    // at build time, which is the build machine's checkout and does not exist
+    // on a clean runner: the process then exits with "Static files unavailable".
+    // Pin it to this checkout so the lane works with any binary.
+    STATIC_DIR: join(root, 'web/static'),
   });
   await Promise.all([
     waitFor(appUrl, appServer, 'Acceptance application'),
