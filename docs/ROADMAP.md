@@ -1306,6 +1306,36 @@ it. Measured live: cursor alternates `rgb(164, 206, 120)` ↔ transparent on the
 250 px selection block paints `rgb(63, 107, 44)`; the toolbar stays inside the
 shell at both 1440×900 and 390×844.
 
+## Deploy reachability and the shell refresh, 2026-12-08 — implemented
+
+Owner report after the 0.3.20 install: the harness could not be opened through
+Turtle Shell, the VPN trusted path did not work, Vietnamese typing tore
+characters apart again, the DSH card lost its start/stop/restart buttons, and
+installing must stop taking DeepSeek Harness down.
+
+- **The harness opened a blank page from anywhere but loopback.** The fallback
+  for `STATIC_DIR` was the checkout the binary was compiled in. That path exists
+  on the build host and nowhere else, so the packaged binary answered "Static
+  files unavailable" and exited. It now resolves `STATIC_DIR`, then `web/static`
+  beside the executable (the release layout ships `bin/` and `web/` as
+  siblings), then the checkout. This is also why the fresh-machine browser lane
+  could not start the published binary it downloaded.
+- **The shipped CSS fix never reached an open tab.** `sw.js` decided "is this a
+  new deploy?" by fetching `/` and comparing bytes. HTML only changes when the
+  markup does, and the IME preedit fix touched only `style.css`, so the worker
+  kept serving the previous shell for as long as the browser kept it: the fix
+  was live on disk and invisible in the browser, which reads exactly like a
+  regression. `/api/build` now publishes a stamp derived from the precached
+  files (both backends), the worker records it at install and compares it, and
+  the cache name moved to `ts-shell-v8`.
+- **Installing restarted the harness.** The single-user installer treated
+  `dsh.service` and `opencode-web.service` as pre-rename leftovers and ran
+  `disable --now` on them, then started them again at the end. They are the
+  units the script writes. Only `ts-helper`/`ts-dsh`/`ts-opencode` are retired
+  now, and a unit whose port is already served is enabled and left untouched —
+  neither stopped nor restarted. The rollback path no longer disables them
+  either.
+
 ## Local release lane, 2026-12-08 — implemented
 
 Owner decision: releases are built and published from this Debian host from now

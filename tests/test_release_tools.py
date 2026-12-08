@@ -107,6 +107,39 @@ class VerifyRelease(unittest.TestCase):
                                   (self.directory / 'SOURCE.txt').read_text(), re.MULTILINE))
 
 
+class BuildStampContract(unittest.TestCase):
+    """The shell deploy check must key on a build stamp, not on the HTML bytes.
+
+    The 2026-12-08 release changed only style.css, which left index.html
+    byte-identical, so a worker comparing `/` never refreshed and the shipped
+    IME preedit fix looked reverted in every open tab.
+    """
+
+    def setUp(self):
+        self.worker = (ROOT / 'web/static/sw.js').read_text()
+        self.python = (ROOT / 'web/app.py').read_text()
+
+    def test_worker_asks_for_the_build_stamp(self):
+        self.assertIn("'/api/build'", self.worker)
+        self.assertIn('BUILD_STAMP_KEY', self.worker)
+
+    def test_worker_records_the_stamp_at_install(self):
+        install = self.worker[self.worker.index("addEventListener('install'"):self.worker.index("addEventListener('activate'")]
+        self.assertIn('BUILD_STAMP_KEY', install,
+                      'without a stamp at install, the first deploy check reloads a fresh page')
+
+    def test_both_servers_answer_the_same_endpoint(self):
+        self.assertIn('"/api/build"', self.python)
+        rust = (ROOT / 'crates/server/src/api.rs').read_text()
+        self.assertIn('"/api/build"', rust)
+        # The worker must be able to read it before it knows whether to sign in.
+        gate = rust[rust.index('async fn gate('):rust.index('pub async fn rpc(')]
+        self.assertIn('"/api/build"', gate)
+
+    def test_the_cache_name_was_bumped_for_the_new_worker(self):
+        self.assertIn("ts-shell-v8", self.worker)
+
+
 class WorkflowToolchainFree(unittest.TestCase):
     """CI must stay a fresh-machine mechanism check, never a build lane."""
 

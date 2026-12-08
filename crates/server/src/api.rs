@@ -163,7 +163,11 @@ async fn ticket(State(app): State<App>, headers: HeaderMap, Json(v): Json<Value>
 }
 async fn gate(State(app): State<App>, mut request: Request, next: Next) -> Response {
     let path = request.uri().path();
+    // /api/build joins the unauthenticated set for the same reason the static
+    // shell is unauthenticated: it describes files anyone can already fetch, and
+    // the service worker has to read it before it knows whether to sign in.
     if path == "/api/health"
+        || path == "/api/build"
         || path == "/api/owner/session"
         || path == "/api/owner/login"
         || !path.starts_with("/api/")
@@ -618,6 +622,53 @@ async fn upload(
         )
     }
 }
+/// Identity of the shell this server is serving.
+///
+/// Derived from the size and modification time of every file the service worker
+/// precaches, so it moves whenever a deploy changes any of them and stays put
+/// across a restart. Files that are missing contribute their absence, which is
+/// itself a change worth refreshing for. The value is only ever compared, never
+/// parsed, so a stable hex digest is enough.
+fn build_stamp(root: &std::path::Path) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    const SHELL: [&str; 10] = [
+        "index.html",
+        "style.css",
+        "navigation.css",
+        "product.css",
+        "app.js",
+        "navigation.js",
+        "product.js",
+        "pwa.js",
+        "sw.js",
+        "manifest.webmanifest",
+    ];
+    let mut hasher = Sha256::new();
+    for name in SHELL {
+        hasher.update(name.as_bytes());
+        match std::fs::metadata(root.join(name)) {
+            Ok(meta) => {
+                hasher.update(meta.len().to_le_bytes());
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                hasher.update(modified.to_le_bytes());
+            }
+            Err(_) => hasher.update(b"missing"),
+        }
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(16);
+    for byte in &digest[..8] {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
 pub fn app(static_root: PathBuf) -> Result<Router, String> {
     let state = crate::paths::state();
     std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
@@ -631,8 +682,27 @@ pub fn app(static_root: PathBuf) -> Result<Router, String> {
         failures: Arc::new(Mutex::new(Vec::new())),
     };
     connection(&app)?.execute_batch("CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,username TEXT,csrf TEXT,expires INTEGER);CREATE TABLE IF NOT EXISTS tickets(token TEXT PRIMARY KEY,owner TEXT NOT NULL,area TEXT NOT NULL,path TEXT NOT NULL,kind TEXT NOT NULL,expires INTEGER NOT NULL,identity TEXT NOT NULL);").map_err(|e|e.to_string())?;
+    // A build stamp the service worker can compare instead of the HTML.
+    //
+    // The worker used to decide "is this deploy different?" by fetching `/` and
+    // comparing its bytes. The shell's HTML only changes when the markup does,
+    // so a release that touched only `style.css` — the 2026-12-08 IME preedit
+    // fix was exactly that — left every cached worker serving the previous
+    // shell indefinitely, and the fix looked reverted. The stamp is derived from
+    // the files the server is actually serving, so any shell change moves it.
+    // The stamp is recomputed per request: ten metadata reads, and a shell file
+    // replaced in place (a hot swap of one release directory) must move it
+    // without waiting for a restart.
+    let shell_root = static_root.clone();
     let router = Router::new()
         .route("/api/health", get(|| async { Json(json!({"ok":true})) }))
+        .route(
+            "/api/build",
+            get(move || {
+                let root = shell_root.clone();
+                async move { Json(json!({"build": build_stamp(&root)})) }
+            }),
+        )
         .route("/api/owner/login", post(login))
         .route("/api/owner/session", get(owner_session))
         .route("/api/owner/logout", post(logout))
@@ -755,6 +825,30 @@ mod tests {
         assert_eq!(parse_range("bytes=10-", 10), None);
         assert_eq!(parse_range("bytes=0-1,3-4", 10), None);
     }
+    #[test]
+    fn the_build_stamp_moves_when_any_shell_file_changes() {
+        // A release that touched only style.css left `index.html` byte-identical,
+        // so a worker comparing `/` never refreshed and shipped CSS fixes never
+        // reached an open tab. The stamp must follow every precached file.
+        let dir = std::env::temp_dir().join(format!("ts-build-stamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index.html"), "<!doctype html>").unwrap();
+        std::fs::write(dir.join("style.css"), "a{}").unwrap();
+        let first = build_stamp(&dir);
+        assert_eq!(build_stamp(&dir), first, "the stamp is stable across calls");
+        std::fs::write(dir.join("style.css"), "a{color:red}").unwrap();
+        assert_ne!(
+            build_stamp(&dir),
+            first,
+            "a stylesheet change moves the stamp"
+        );
+        // A missing shell file is itself a change worth refreshing for.
+        std::fs::remove_file(dir.join("style.css")).unwrap();
+        assert_ne!(build_stamp(&dir), first);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn rejects_foreign_origin() {
         let mut h = HeaderMap::new();
