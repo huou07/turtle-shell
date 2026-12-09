@@ -12,7 +12,7 @@
 # reads: `current` is resolved before anything is removed, and a release is kept
 # if it is the resolved target or one of the newest $KEEP.
 #
-# Usage: tools/prune-host-state.sh [--dry-run] [--keep N] [--keep-tmp]
+# Usage: tools/prune-host-state.sh [--dry-run] [--keep N] [--keep-tmp] [--deep]
 set -euo pipefail
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -22,6 +22,7 @@ KEEP=3
 DRY=0
 KEEP_TMP=0
 DEEP=0
+FROM_INSTALLER=0
 
 log() { printf '\n== %s\n' "$*"; }
 say() { printf '   %s\n' "$*"; }
@@ -32,7 +33,8 @@ while [[ $# -gt 0 ]]; do
     --keep) KEEP=${2:?--keep needs a count}; shift ;;
     --keep-tmp) KEEP_TMP=1 ;;
     --deep) DEEP=1 ;;
-    *) printf 'usage: %s [--dry-run] [--keep N] [--keep-tmp] [--deep]\n' "$0" >&2; exit 2 ;;
+    --from-installer) FROM_INSTALLER=1 ;;
+    *) printf 'usage: %s [--dry-run] [--keep N] [--keep-tmp] [--deep] [--from-installer]\n' "$0" >&2; exit 2 ;;
   esac
   shift
 done
@@ -62,11 +64,22 @@ remove() {
 
 size_of() { du -sh -- "$1" 2>/dev/null | cut -f1 || echo '?'; }
 
-# Nothing is pruned while the host is mid-install: a release directory appears
-# before `current` is repointed, so a concurrent run's tree would look unused.
-if pgrep -f 'install-single-user\.sh' >/dev/null 2>&1; then
-  printf 'error: an install is running; prune after it finishes\n' >&2
-  exit 1
+# Nothing is pruned while another install is mid-run: a release directory
+# appears before `current` is repointed, so a concurrent run's tree would look
+# unused. The installer marks itself with a pid file and calls back with
+# --from-installer once `current` is repointed.
+#
+# A `pgrep` over command lines was the first attempt and it was wrong twice: it
+# matched the installer's own process (so the auto-prune never ran) and any
+# shell that merely named the script. A pid file says exactly what is running,
+# and a stale one is ignored once its process is gone.
+INSTALLING_FILE=$INSTALL/.installing
+if [[ $FROM_INSTALLER = 0 && -f $INSTALLING_FILE ]]; then
+  installer_pid=$(tr -dc '0-9' <"$INSTALLING_FILE" || true)
+  if [[ -n $installer_pid ]] && kill -0 "$installer_pid" 2>/dev/null; then
+    printf 'error: an install is running (pid %s); prune after it finishes\n' "$installer_pid" >&2
+    exit 1
+  fi
 fi
 
 if [[ -d $RELEASES ]]; then

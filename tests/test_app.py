@@ -582,6 +582,40 @@ class DashboardApiTests(unittest.TestCase):
         with patch("web.app.build_opener", return_value=opener):
             self.assertEqual(app.app_health("http://127.0.0.1:4000/", "GET"), "available")
 
+    def test_an_invalid_registry_names_the_application_to_fix(self):
+        """One bad field must not blank the tab without saying which app.
+
+        A 225 character description on 2026-12-09 made /api/apps answer
+        "Application configuration is unavailable or invalid." and the Apps tab
+        rendered nothing, so the owner could not tell what to repair.
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "apps.json"
+            path.write_text(json.dumps({"apps": [
+                {"name": "Fine", "url": "http://127.0.0.1:4000/"},
+                {"name": "OR — remote editor", "url": "http://127.0.0.1:8737/",
+                 "description": "x" * 225},
+            ]}))
+            with patch.dict(os.environ, {"APPS_FILE": str(path)}):
+                with urlopen(f"{self.base}/api/apps") as response:
+                    data = json.load(response)
+        self.assertFalse(data["available"])
+        self.assertIn("OR — remote editor", data["reason"])
+        self.assertIn("225", data["reason"])
+        self.assertIn("160", data["reason"])
+
+    def test_an_unreadable_registry_keeps_the_generic_reason(self):
+        # A file that is not JSON is a different problem from a rule violation:
+        # naming a field would be a guess there.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "apps.json"
+            path.write_text("{not json")
+            with patch.dict(os.environ, {"APPS_FILE": str(path)}):
+                with urlopen(f"{self.base}/api/apps") as response:
+                    data = json.load(response)
+        self.assertFalse(data["available"])
+        self.assertIn("invalid JSON", data["reason"])
+
     def test_app_registry_rejects_script_urls(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "apps.json"

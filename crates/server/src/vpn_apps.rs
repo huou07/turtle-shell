@@ -438,6 +438,19 @@ mod tests {
     }
     #[test]
     fn relay_removal_closes_listener_and_active_connections_without_changing_bytes() {
+        // The port is taken by binding port 0 and dropping the listener, so
+        // another test thread can claim it in the gap before the relay binds.
+        // That is a property of the fixture, not of the relay, so a claimed port
+        // retries with a fresh one instead of failing the suite (2026-12-09).
+        for _ in 0..8 {
+            if try_relay_removal() {
+                return;
+            }
+        }
+        panic!("could not take a free port for the relay fixture");
+    }
+
+    fn try_relay_removal() -> bool {
         let backend = TcpListener::bind("127.0.0.1:0").unwrap();
         let target = backend.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -455,7 +468,7 @@ mod tests {
         let free = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = free.local_addr().unwrap();
         drop(free);
-        let relay = start(
+        let relay = match start(
             Config {
                 name: "Fixture".into(),
                 target,
@@ -463,9 +476,18 @@ mod tests {
             },
             address,
             None,
-        )
-        .unwrap();
-        let mut client = TcpStream::connect(address).unwrap();
+        ) {
+            Ok(relay) => relay,
+            Err(_) => {
+                // Someone else took the port between the probe and the bind.
+                let _ = server.join();
+                return false;
+            }
+        };
+        let Ok(mut client) = TcpStream::connect(address) else {
+            let _ = server.join();
+            return false;
+        };
         client
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
@@ -478,6 +500,7 @@ mod tests {
         assert_eq!(client.read(&mut rest).unwrap(), 0);
         assert!(TcpStream::connect(address).is_err());
         server.join().unwrap();
+        true
     }
     #[test]
     fn privileged_and_existing_bridge_ports_are_reserved() {

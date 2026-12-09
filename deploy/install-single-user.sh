@@ -17,6 +17,11 @@ STATE=$HOME_DIR/.local/share/turtle-shell
 UNITS=$HOME_DIR/.config/systemd/user
 STAMP=$(date +%Y%m%d-%H%M%S)
 BACKUP=$STATE/backups/$STAMP
+# A flag file, not a `pgrep` over the process list: matching a command line also
+# matched anything that merely mentioned the script's name (the test harness, a
+# shell holding the path as an argument), and made the auto-prune refuse.
+INSTALLING=$STATE/.installing
+trap 'rm -f "$INSTALLING"' EXIT
 RELEASE=$INSTALL/releases/$STAMP
 # Packaged (system) units: current names plus the pre-rename ts-* names that an
 # existing host still carries, plus the even older per-owner user units.
@@ -39,6 +44,7 @@ command -v systemctl >/dev/null || die "systemctl missing"
 
 log "Backing up the packaged layout to $BACKUP"
 mkdir -p "$BACKUP" "$STATE"
+printf '%s\n' "$$" >"$INSTALLING"
 sudo tar -C / -czf "$STATE/root-backup.tar.gz" \
   etc/turtle-shell var/lib/turtle-shell var/lib/ts-control \
   var/lib/ts-private opt/turtle-shell usr/lib/turtle-shell \
@@ -338,7 +344,8 @@ sudo systemctl enable --now turtle-shell-power.timer turtle-shell-gpu.timer turt
 # trees, 1.1 GB, by 2026-12-08). The prune keeps `current` and the newest few,
 # which is exactly what a rollback needs.
 log "Pruning old release trees"
-TURTLE_SHELL_INSTALL=$INSTALL "$REPO/tools/prune-host-state.sh" --keep-tmp >/dev/null || true
+TURTLE_SHELL_INSTALL=$INSTALL "$REPO/tools/prune-host-state.sh" \
+  --keep-tmp --from-installer >/dev/null || true
 
 log "Done"
 echo "State:   $STATE"
