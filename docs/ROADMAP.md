@@ -1306,6 +1306,35 @@ it. Measured live: cursor alternates `rgb(164, 206, 120)` ↔ transparent on the
 250 px selection block paints `rgb(63, 107, 44)`; the toolbar stays inside the
 shell at both 1440×900 and 390×844.
 
+## Why the Apps tab went empty, 2026-12-09 — implemented
+
+The owner reported the Apps tab rendering nothing. It was not the shell: one
+registry entry carried a 225 character description, over the documented 160
+limit, and `validate_apps` rejects the whole document for any violation. The
+tab then showed a fixed sentence — "Application configuration is unavailable or
+invalid." — with no entry and no field named, so the only way to find it was to
+read the rules in the source.
+
+- Both backends now reject with a message that names the entry and the rule:
+  `` `OR — remote editor` has a 225 character description; the limit is 160. ``
+  The Rust `validate_apps` returns `Result<Vec<Value>, String>`, `collect_apps`
+  puts that string in `reason`, and a rejected add/update answers
+  `{"error": <reason>}` so the form under Settings shows what to fix. The
+  reference server does the same, and keeps the generic sentence only for a file
+  that is not JSON at all, where naming a field would be a guess.
+- The host's registry was repaired by shortening that one description to 152
+  characters; the previous file is at `/tmp/apps.json.before-2026-12-09`.
+- Found while fixing it: the auto-prune added on 2026-12-08 never ran. Its guard
+  matched the installer's own process (`pgrep -f install-single-user\.sh`), so
+  every install printed "an install is running" and kept every release tree. The
+  installer now marks itself with a pid file in the state directory, the prune
+  calls back with `--from-installer`, and a stale pid file is ignored once its
+  process is gone. A command-line match also hit unrelated shells that merely
+  named the script, which is why it is a pid file and not a smarter `pgrep`.
+- `vpn_apps`' relay fixture picked a free port by binding and dropping it, so a
+  parallel test thread could claim the port in the gap and fail the suite
+  intermittently (seen once here). It now retries with a fresh port.
+
 ## Host disk growth, 2026-12-08 — implemented
 
 Repeated installs and release builds grew the host without any bound, and the

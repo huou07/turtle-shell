@@ -176,8 +176,37 @@ class HostPrune(unittest.TestCase):
         self.assertIn('$path == "$current"', self.script)
 
     def test_it_refuses_to_run_during_an_install(self):
-        self.assertIn("install-single-user", self.script)
+        # A pid file, not a command-line match: `pgrep -f install-single-user.sh`
+        # matched the caller's own shell and every test that named the file.
+        self.assertIn('.installing', self.script)
+        self.assertIn('kill -0', self.script)
+        self.assertNotIn('pgrep -f', self.script)
         self.assertIn('exit 1', self.script)
+
+    def test_a_stale_install_flag_does_not_block_pruning(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            releases = pathlib.Path(tmp) / 'releases'
+            (releases / '20260101-000000').mkdir(parents=True)
+            (releases / '20260102-000000').mkdir(parents=True)
+            (pathlib.Path(tmp) / 'current').symlink_to(releases / '20260102-000000')
+            # A pid that cannot be running: the flag is stale, so pruning proceeds.
+            (pathlib.Path(tmp) / '.installing').write_text('999999999\n')
+            env = dict(os.environ, HOME=tmp, TURTLE_SHELL_INSTALL=tmp)
+            result = subprocess.run(['bash', str(ROOT / 'tools/prune-host-state.sh'),
+                                     '--keep', '0', '--keep-tmp'],
+                                    capture_output=True, text=True, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(sorted(p.name for p in releases.iterdir()),
+                             ['20260102-000000'])
+
+    def test_the_installer_can_prune_its_own_run(self):
+        # Without this the guard matched the installer's own process and the
+        # auto-prune never ran: it printed "an install is running" on every
+        # install until 2026-12-09.
+        self.assertIn('--from-installer', self.script)
+        installer = (ROOT / 'deploy/install-single-user.sh').read_text()
+        self.assertIn('--from-installer', installer)
 
     def test_it_can_be_dry_run(self):
         self.assertIn('--dry-run', self.script)

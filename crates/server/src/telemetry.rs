@@ -1687,35 +1687,70 @@ fn raw_loopback(value: &Value) -> bool {
 fn folded(s: &str) -> String {
     s.to_lowercase().replace('ß', "ss").replace('ς', "σ")
 }
-fn validate_apps(config: &Value) -> Result<Vec<Value>, ()> {
-    let entries = config["apps"].as_array().ok_or(())?;
+fn validate_apps(config: &Value) -> Result<Vec<Value>, String> {
+    // The reason names the entry and the field. Without that, one field over its
+    // limit hides every application behind "unavailable or invalid" with no way
+    // to find it (2026-12-09: a 225 character description did exactly that).
+    let entries = config["apps"]
+        .as_array()
+        .ok_or("The registry is not an object with an `apps` list.")?;
     if entries.len() > 20 {
-        return Err(());
+        return Err(format!(
+            "The registry lists {} applications; the limit is 20.",
+            entries.len()
+        ));
     }
     let mut names = BTreeSet::new();
     let mut out = Vec::new();
-    for e in entries {
-        let name = e["name"].as_str().ok_or(())?;
+    for (index, e) in entries.iter().enumerate() {
+        let label = match e["name"].as_str() {
+            Some(name) if !name.trim().is_empty() => format!("`{}`", name.trim()),
+            _ => format!("application #{}", index + 1),
+        };
+        let name = e["name"]
+            .as_str()
+            .ok_or_else(|| format!("{label} has no name."))?;
+        if name.trim().is_empty() {
+            return Err(format!("{label} has an empty name."));
+        }
+        if name.chars().count() > 60 {
+            return Err(format!(
+                "{label} has a {} character name; the limit is 60.",
+                name.chars().count()
+            ));
+        }
         let description = e
             .get("description")
             .unwrap_or(&Value::Null)
             .as_str()
             .unwrap_or("");
+        if e.get("description")
+            .map(|v| !v.is_string())
+            .unwrap_or(false)
+        {
+            return Err(format!("{label} has a description that is not text."));
+        }
+        if description.chars().count() > 160 {
+            return Err(format!(
+                "{label} has a {} character description; the limit is 160.",
+                description.chars().count()
+            ));
+        }
         let category = e
             .get("category")
             .and_then(Value::as_str)
             .unwrap_or("Application");
-        if name.trim().is_empty()
-            || name.chars().count() > 60
-            || valid_url(&e["url"]).is_none()
-            || description.chars().count() > 160
-            || category.chars().count() > 40
-            || e.get("description")
-                .map(|v| !v.is_string())
-                .unwrap_or(false)
-            || e.get("category").map(|v| !v.is_string()).unwrap_or(false)
-        {
-            return Err(());
+        if e.get("category").map(|v| !v.is_string()).unwrap_or(false) {
+            return Err(format!("{label} has a category that is not text."));
+        }
+        if category.chars().count() > 40 {
+            return Err(format!(
+                "{label} has a {} character category; the limit is 40.",
+                category.chars().count()
+            ));
+        }
+        if valid_url(&e["url"]).is_none() {
+            return Err(format!("{label} has no usable launch URL."));
         }
         if !(e["health_url"].is_null()
             || valid_url(&e["health_url"])
@@ -1723,10 +1758,12 @@ fn validate_apps(config: &Value) -> Result<Vec<Value>, ()> {
                 .unwrap_or(false)
                 && raw_loopback(&e["health_url"]))
         {
-            return Err(());
+            return Err(format!(
+                "{label} needs a health URL on this host (127.0.0.1, localhost or ::1), or none."
+            ));
         }
         if !e["management_url"].is_null() && valid_url(&e["management_url"]).is_none() {
-            return Err(());
+            return Err(format!("{label} has an unusable management URL."));
         }
         // An optional systemd unit the owner pointed at this app. It is a name,
         // never a command line: start/stop/restart is the whole vocabulary.
@@ -1736,25 +1773,42 @@ fn validate_apps(config: &Value) -> Result<Vec<Value>, ()> {
             .unwrap_or("")
             .trim()
             .to_string();
-        if service.len() > 96
-            || service
-                .chars()
-                .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '@')))
-            || (!service.is_empty() && !service.ends_with(".service"))
+        if service.len() > 96 {
+            return Err(format!(
+                "{label} has a {} character unit name; the limit is 96.",
+                service.len()
+            ));
+        }
+        if service
+            .chars()
+            .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '@')))
         {
-            return Err(());
+            return Err(format!(
+                "{label} has a unit name that must be a name, not a command."
+            ));
+        }
+        if !service.is_empty() && !service.ends_with(".service") {
+            return Err(format!(
+                "{label} has a unit name that must end in .service."
+            ));
         }
         let method = e
             .get("health_method")
             .and_then(Value::as_str)
             .unwrap_or("GET");
-        if !["GET", "HEAD"].contains(&method)
-            || e.get("health_method")
-                .map(|v| !v.is_string())
-                .unwrap_or(false)
-            || !names.insert(folded(name.trim()))
+        if e.get("health_method")
+            .map(|v| !v.is_string())
+            .unwrap_or(false)
         {
-            return Err(());
+            return Err(format!("{label} has a health method that is not text."));
+        }
+        if !["GET", "HEAD"].contains(&method) {
+            return Err(format!(
+                "{label} has a health method that is not GET or HEAD."
+            ));
+        }
+        if !names.insert(folded(name.trim())) {
+            return Err(format!("{label} is listed more than once."));
         }
         out.push(json!({"name":name.trim(),"url":e["url"],"description":description,"category":category,"health_url":e["health_url"],"health_method":method,"management_url":e["management_url"],"service":service}));
     }
@@ -1818,8 +1872,14 @@ fn health(url: &str, method: &str) -> String {
     }
 }
 fn collect_apps(api: &Api) -> Value {
-    let Ok(items) = validate_apps(&read_registry()) else {
-        return json!({"available":false,"reason":"Application configuration is unavailable or invalid.","apps":[]});
+    let items = match validate_apps(&read_registry()) {
+        Ok(items) => items,
+        // The owner-facing reason names the entry and the field, so a registry
+        // that became unreadable in one place says where instead of leaving the
+        // whole tab blank.
+        Err(reason) => {
+            return json!({"available":false,"reason":reason,"apps":[]});
+        }
     };
     // Resolving the unit is what lets the card offer start/stop/restart at all,
     // so it happens here instead of on a click: an app without a unit simply
@@ -2529,7 +2589,7 @@ fn control_app_service(api: &Api, request: &Value) -> Result<Value, String> {
     if name.is_empty() {
         return Err("Choose an application".into());
     }
-    let items = validate_apps(&read_registry()).map_err(|_| "Application registry unavailable")?;
+    let items = validate_apps(&read_registry())?;
     let app = items
         .iter()
         .find(|i| folded(i["name"].as_str().unwrap_or("")) == folded(name))
@@ -2647,25 +2707,25 @@ fn save_apps(path: &Path, items: Vec<Value>) -> std::io::Result<()> {
     }
     result
 }
-fn change_apps(change: &Value) -> Result<(), ()> {
+fn change_apps(change: &Value) -> Result<(), String> {
     let path = registry_path();
     let mut items = validate_apps(&read_registry())?;
     let name = change["name"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
-        .ok_or(())?;
+        .ok_or("Choose an application.")?;
     let found = items
         .iter()
         .position(|i| folded(i["name"].as_str().unwrap_or("")) == folded(name.trim()));
     match change["action"].as_str() {
         Some("add") => {
             if found.is_some() {
-                return Err(());
+                return Err(format!("`{}` is already registered.", name.trim()));
             }
             items.push(validate_apps(&json!({"apps":[change["app"]]}))?.remove(0));
         }
         Some("update") => {
-            let index = found.ok_or(())?;
+            let index = found.ok_or_else(|| format!("`{}` is not registered.", name.trim()))?;
             let mut item = validate_apps(&json!({"apps":[change["app"]]}))?.remove(0);
             if change["app"].get("health_url").is_none() {
                 item["health_url"] = items[index]["health_url"].clone();
@@ -2674,12 +2734,12 @@ fn change_apps(change: &Value) -> Result<(), ()> {
             items[index] = item;
         }
         Some("delete") => {
-            items.remove(found.ok_or(())?);
+            items.remove(found.ok_or_else(|| format!("`{}` is not registered.", name.trim()))?);
         }
-        _ => return Err(()),
+        _ => return Err("Action must be add, update or delete.".into()),
     }
     let items = validate_apps(&json!({"apps":items}))?;
-    save_apps(&path, items).map_err(|_| ())
+    save_apps(&path, items).map_err(|_| "Application registry could not be saved.".to_string())
 }
 async fn mutate(State(api): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
     if headers
@@ -2711,12 +2771,17 @@ async fn mutate(State(api): State<Shared>, headers: HeaderMap, body: Bytes) -> R
         let value = collect_apps(&api);
         api.caches.lock().expect("lock poisoned").remove("apps");
         api.icons.lock().expect("lock poisoned").clear();
-        Ok::<_, ()>(value)
+        Ok::<_, String>(value)
     })
     .await
     {
         Ok(Ok(v)) => json_response(v),
-        _ => (
+        // A rejected edit says which rule it broke; the owner can only fix a
+        // form that tells them what was wrong with it.
+        Ok(Err(reason)) => {
+            (StatusCode::BAD_REQUEST, Json(json!({"error": reason}))).into_response()
+        }
+        Err(_) => (
             StatusCode::BAD_REQUEST,
             Json(json!({"error":"Application registry is invalid or could not be saved."})),
         )
@@ -3748,6 +3813,34 @@ mod tests {
         invalid["health_url"] = json!("http://169.254.169.254/latest");
         assert!(validate_apps(&json!({"apps":[invalid]})).is_err());
         assert!(validate_apps(&json!({"apps":[app.clone(),app]})).is_err());
+    }
+
+    #[test]
+    fn a_rejected_registry_names_the_application_and_the_rule() {
+        // A 225 character description on 2026-12-09 made the whole Apps tab
+        // report "Application configuration is unavailable or invalid." with
+        // nothing to point at, and the owner could not tell which app to fix.
+        let app = json!({"name":"OR — remote editor","url":"http://127.0.0.1:8737/"});
+        let mut long = app.clone();
+        long["description"] = json!("x".repeat(225));
+        let reason = validate_apps(&json!({"apps":[long]})).unwrap_err();
+        assert!(
+            reason.contains("OR — remote editor"),
+            "reason was: {reason}"
+        );
+        assert!(reason.contains("225"), "reason was: {reason}");
+        assert!(reason.contains("160"), "reason was: {reason}");
+
+        let mut duplicate = app.clone();
+        duplicate["name"] = json!("or — REMOTE editor");
+        let reason = validate_apps(&json!({"apps":[app.clone(),duplicate]})).unwrap_err();
+        assert!(reason.contains("more than once"), "reason was: {reason}");
+
+        let mut no_url = json!({"name":"Broken"});
+        no_url["url"] = json!("not a url");
+        let reason = validate_apps(&json!({"apps":[no_url]})).unwrap_err();
+        assert!(reason.contains("Broken"), "reason was: {reason}");
+        assert!(reason.contains("launch URL"), "reason was: {reason}");
         for url in [
             "http://user:pass@localhost/",
             "http://@localhost/",

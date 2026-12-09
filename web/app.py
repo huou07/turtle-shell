@@ -950,13 +950,22 @@ def app_health(url: str, method: str) -> str:
 
 
 def validate_app_entries(config: object) -> list[dict]:
+    # Every rejection names the entry and the rule, for the same reason the Rust
+    # server does: one bad field used to blank the whole tab with no way to find
+    # it (a 225 character description did exactly that on 2026-12-09).
+    def reject(label: str, problem: str) -> None:
+        raise ValueError(f"{label} {problem}")
+
     entries = config.get("apps") if isinstance(config, dict) else None
     if not isinstance(entries, list) or len(entries) > 20:
-        raise ValueError
+        reject("The registry", "must be an object with an `apps` list of at most 20 applications.")
     apps = []
-    for entry in entries:
+    for index, entry in enumerate(entries):
+        label = f"application #{index + 1}"
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str) and entry["name"].strip():
+            label = f"`{entry['name'].strip()}`"
         if not isinstance(entry, dict):
-            raise ValueError
+            reject(label, "is not an object.")
         name = entry.get("name")
         url = entry.get("url")
         description = entry.get("description", "")
@@ -964,18 +973,28 @@ def validate_app_entries(config: object) -> list[dict]:
         health_url = entry.get("health_url")
         health_method = entry.get("health_method", "GET")
         management_url = entry.get("management_url")
-        if not isinstance(name, str) or not name.strip() or len(name) > 60 or not valid_app_url(url):
-            raise ValueError
-        if not isinstance(description, str) or len(description) > 160 or not isinstance(category, str) or len(category) > 40:
-            raise ValueError
+        if not isinstance(name, str) or not name.strip():
+            reject(label, "has no name.")
+        if len(name) > 60:
+            reject(label, f"has a {len(name)} character name; the limit is 60.")
+        if not valid_app_url(url):
+            reject(label, "has no usable launch URL.")
+        if not isinstance(description, str):
+            reject(label, "has a description that is not text.")
+        if len(description) > 160:
+            reject(label, f"has a {len(description)} character description; the limit is 160.")
+        if not isinstance(category, str):
+            reject(label, "has a category that is not text.")
+        if len(category) > 40:
+            reject(label, f"has a {len(category)} character category; the limit is 40.")
         if health_url is not None and not valid_health_url(health_url):
-            raise ValueError
+            reject(label, "needs a health URL on this host (127.0.0.1, localhost or ::1), or none.")
         if management_url is not None and not valid_app_url(management_url):
-            raise ValueError
+            reject(label, "has an unusable management URL.")
         if health_method not in {"GET", "HEAD"}:
-            raise ValueError
+            reject(label, "has a health method that is not GET or HEAD.")
         if any(item["name"].casefold() == name.strip().casefold() for item in apps):
-            raise ValueError
+            reject(label, "is listed more than once.")
         apps.append({"name": name.strip(), "url": url, "description": description, "category": category, "health_url": health_url, "health_method": health_method, "management_url": management_url})
     return apps
 
@@ -1006,7 +1025,14 @@ def app_registry() -> dict:
     path = Path(os.environ.get("APPS_FILE", "/var/lib/turtle-shell/apps.json"))
     try:
         apps = validate_app_entries(json.loads(path.read_text()))
-    except (OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError):
+    except json.JSONDecodeError:
+        # Not valid JSON at all: naming a field would be a guess, so this keeps
+        # the generic sentence. It must come before ValueError, which it is.
+        return {"available": False, "reason": "Application configuration is invalid JSON.", "apps": []}
+    except ValueError as error:
+        # A rule the owner can fix: say which one instead of a fixed sentence.
+        return {"available": False, "reason": str(error), "apps": []}
+    except (OSError, UnicodeError, TypeError):
         return {"available": False, "reason": "Application configuration is unavailable or invalid.", "apps": []}
 
     with ThreadPoolExecutor(max_workers=8) as pool:
