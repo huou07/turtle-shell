@@ -679,3 +679,79 @@ test('terminal opens xterm, sends one frame per keystroke batch and closes on si
   await expect(page.locator('#terminal-surface')).toBeVisible();
   expect(errors).toEqual([]);
 });
+
+// The owner types Vietnamese into the terminal and the characters jump. xterm
+// forwards one input type, `insertText`; a phone keyboard's autocorrect arrives
+// as `insertReplacementText`, and its delete key as `deleteContentBackward`
+// without any keydown. Both used to be dropped, so the shell kept the old word
+// and the keyboard's next composition resent the whole thing: duplicated,
+// reordered text on screen.
+test('the terminal forwards the corrections a soft keyboard makes', async ({ page }) => {
+  const sent = [];
+  await page.route('**/api/terminal/ticket', route => route.fulfill({ json: { ticket: 'k'.repeat(64), expires_in: 60 } }));
+  await page.routeWebSocket(/\/api\/terminal\/socket/, socket => {
+    socket.onMessage(message => sent.push(String(message)));
+    setTimeout(() => socket.send(Buffer.from('turtle-prompt$ ')), 20);
+  });
+  await page.goto('/#/ssh');
+  await expect(page.locator('#terminal-state')).toHaveText('Connected');
+  await page.locator('#terminal-surface').click();
+
+  const input = () => sent.filter(frame => frame.includes('"input"')).map(frame => JSON.parse(frame).data).join('');
+  const correction = (inputType, data, value) => page.evaluate(({ inputType, data, value }) => {
+    const area = window.__tsTerminal.textarea;
+    area.focus();
+    area.value = value;
+    const event = new InputEvent('beforeinput', { inputType, data, bubbles: true, cancelable: true, composed: true });
+    area.dispatchEvent(event);
+    // A real keyboard inserts the replacement when nothing cancelled it.
+    if (!event.defaultPrevented) {
+      area.value = data ?? '';
+      area.dispatchEvent(new InputEvent('input', { inputType, data, bubbles: true, composed: true }));
+    }
+  }, { inputType, data, value });
+
+  // Autocorrect replaces the word the shell already has: backspaces, then the
+  // replacement, the same bytes a physical Backspace sends.
+  await correction('insertReplacementText', 'the', 'teh');
+  await expect.poll(input).toBe('\x7f\x7f\x7fthe');
+
+  // The soft keyboard's delete key has no keydown to cancel, so it has to be
+  // forwarded from the beforeinput event alone.
+  sent.length = 0;
+  await correction('deleteContentBackward', null, 'ab');
+  await expect.poll(input).toBe('\x7f');
+
+  // A paste from the keyboard's own menu, which never fires a `paste` event.
+  sent.length = 0;
+  await correction('insertFromPaste', 'xin chào', '');
+  await expect.poll(input).toBe('xin chào');
+
+  // A composition sends nothing while the preedit is open, then the committed
+  // text exactly once — never the preedit and its committed form both.
+  sent.length = 0;
+  await page.evaluate(() => {
+    const area = window.__tsTerminal.textarea;
+    area.value = '';
+    area.dispatchEvent(new CompositionEvent('compositionstart', { data: '', bubbles: true }));
+    area.value = 'viê';
+    area.dispatchEvent(new CompositionEvent('compositionupdate', { data: 'viê', bubbles: true }));
+  });
+  await page.waitForTimeout(150);
+  expect(input()).toBe('');
+  await page.evaluate(() => {
+    const area = window.__tsTerminal.textarea;
+    area.value = 'việt';
+    area.dispatchEvent(new CompositionEvent('compositionend', { data: 'việt', bubbles: true }));
+  });
+  await expect.poll(input).toBe('việt');
+  // The scratch buffer is left empty, so the next composition starts at zero
+  // instead of appending to a growing one.
+  await expect.poll(() => page.evaluate(() => window.__tsTerminal.textarea.value)).toBe('');
+
+  // A physical key still travels once: the keydown path already sent it, and the
+  // matching insertText must not send it again.
+  sent.length = 0;
+  await page.keyboard.type('a b');
+  await expect.poll(input).toBe('a b');
+});
