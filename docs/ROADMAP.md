@@ -1383,6 +1383,14 @@ installing must stop taking DeepSeek Harness down.
   regression. `/api/build` now publishes a stamp derived from the precached
   files (both backends), the worker records it at install and compares it, and
   the cache name moved to `ts-shell-v8`.
+- **A file cached on first use never moved that stamp.** `terminal.js` and the
+  xterm bundle are fetched when the terminal is opened, not precached, so a
+  release that changed only them left `/api/build` identical: the worker never
+  refreshed and served the old terminal for as long as the browser kept the
+  cache — the 2026-12-13 keyboard-correction fix would have looked reverted the
+  same way the CSS fix did. The stamp now covers every file under the static
+  root (both backends), a deploy refresh deletes the entries the precache list
+  does not own, and the cache name moved to `ts-shell-v9`.
 - **Installing restarted the harness.** The single-user installer treated
   `dsh.service` and `opencode-web.service` as pre-rename leftovers and ran
   `disable --now` on them, then started them again at the end. They are the

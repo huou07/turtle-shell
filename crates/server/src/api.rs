@@ -629,38 +629,50 @@ async fn upload(
 /// across a restart. Files that are missing contribute their absence, which is
 /// itself a change worth refreshing for. The value is only ever compared, never
 /// parsed, so a stable hex digest is enough.
+/// Identity of the shell this server is serving.
+///
+/// Derived from the size and modification time of every file under the static
+/// root, not only the ones the service worker precaches. The worker compares
+/// this instead of fetching `/` and comparing bytes: the HTML only changes when
+/// the markup does, so a release that touched only `style.css` left every
+/// cached worker on the previous shell for as long as the browser kept it. The
+/// terminal script is cached on first use rather than precached, and its fix
+/// has to move the stamp too, or a phone that opened the terminal once keeps
+/// that build for good.
 fn build_stamp(root: &std::path::Path) -> String {
-    use sha2::{Digest, Sha256};
+    use sha2::Digest;
     use std::fmt::Write as _;
-    const SHELL: [&str; 10] = [
-        "index.html",
-        "style.css",
-        "navigation.css",
-        "product.css",
-        "app.js",
-        "navigation.js",
-        "product.js",
-        "pwa.js",
-        "sw.js",
-        "manifest.webmanifest",
-    ];
-    let mut hasher = Sha256::new();
-    for name in SHELL {
-        hasher.update(name.as_bytes());
-        match std::fs::metadata(root.join(name)) {
-            Ok(meta) => {
-                hasher.update(meta.len().to_le_bytes());
-                let modified = meta
-                    .modified()
-                    .ok()
-                    .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
-                hasher.update(modified.to_le_bytes());
+
+    fn walk(root: &std::path::Path, dir: &std::path::Path, hasher: &mut Sha256) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut paths: Vec<std::path::PathBuf> =
+            entries.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+        paths.sort();
+        for path in paths {
+            if path.is_dir() {
+                walk(root, &path, hasher);
+                continue;
             }
-            Err(_) => hasher.update(b"missing"),
+            let Ok(meta) = path.metadata() else {
+                continue;
+            };
+            let relative = path.strip_prefix(root).unwrap_or(&path);
+            hasher.update(relative.to_string_lossy().as_bytes());
+            hasher.update(meta.len().to_le_bytes());
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            hasher.update(modified.to_le_bytes());
         }
     }
+
+    let mut hasher = sha2::Sha256::new();
+    walk(root, root, &mut hasher);
     let digest = hasher.finalize();
     let mut out = String::with_capacity(16);
     for byte in &digest[..8] {
@@ -845,6 +857,23 @@ mod tests {
         );
         // A missing shell file is itself a change worth refreshing for.
         std::fs::remove_file(dir.join("style.css")).unwrap();
+        assert_ne!(build_stamp(&dir), first);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_build_stamp_counts_a_file_cached_only_on_first_use() {
+        // The terminal script and the xterm bundle are fetched when the
+        // terminal is opened, not precached, so a stamp built from the precache
+        // list never moved when the terminal changed and the worker kept the
+        // old script for good.
+        let dir = std::env::temp_dir().join(format!("ts-build-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("vendor")).unwrap();
+        std::fs::write(dir.join("index.html"), "<!doctype html>").unwrap();
+        std::fs::write(dir.join("vendor/xterm.js"), "one").unwrap();
+        let first = build_stamp(&dir);
+        std::fs::write(dir.join("vendor/xterm.js"), "two").unwrap();
         assert_ne!(build_stamp(&dir), first);
         let _ = std::fs::remove_dir_all(&dir);
     }

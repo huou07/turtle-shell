@@ -19,7 +19,7 @@
 // replaced has to drop files the previous one cached under the old name — the
 // terminal script in particular, which is cached on first use and never part of
 // the precache list.
-const CACHE = 'ts-shell-v8';
+const CACHE = 'ts-shell-v9';
 const SHELL_URL = '/';
 const SHELL = [
   '/',
@@ -126,6 +126,15 @@ function refreshShell(cache) {
   if (!refreshing) {
     refreshing = (async () => {
       await fillShell(cache);
+      // A file cached on first use — the terminal script, the xterm bundle — is
+      // not in the precache list, and this cache serves it without asking the
+      // server. Without dropping those entries a deploy that fixed the terminal
+      // would keep running the old one for as long as the browser kept the
+      // cache, which reads exactly like the fix never shipped.
+      const kept = new Set([...SHELL, BUILD_STAMP_KEY]);
+      for (const request of await cache.keys()) {
+        if (!kept.has(new URL(request.url).pathname)) await cache.delete(request);
+      }
       const clients = await self.clients.matchAll({ type: 'window' });
       for (const client of clients) client.postMessage({ type: 'ts-shell-updated' });
     })().finally(() => { refreshing = null; });

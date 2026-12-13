@@ -306,7 +306,16 @@ class BuildStampContract(unittest.TestCase):
         self.assertIn('"/api/build"', gate)
 
     def test_the_cache_name_was_bumped_for_the_new_worker(self):
-        self.assertIn("ts-shell-v8", self.worker)
+        self.assertIn("ts-shell-v9", self.worker)
+
+    def test_a_deploy_drops_files_the_worker_cached_on_first_use(self):
+        # terminal.js and the xterm bundle are cached the first time the route
+        # asks for them, so refilling the precache list alone would keep serving
+        # the old terminal after a deploy that fixed it.
+        refresh = self.worker[self.worker.index('function refreshShell'):]
+        refresh = refresh[:refresh.index('\n}')]
+        self.assertIn('cache.keys()', refresh)
+        self.assertIn('cache.delete', refresh)
 
 
 class WorkflowToolchainFree(unittest.TestCase):
