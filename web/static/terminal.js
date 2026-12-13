@@ -123,6 +123,87 @@
     }
   }
 
+
+  // xterm forwards exactly one input type: `insertText`. A phone keyboard's
+  // autocorrect arrives as `insertReplacementText`, its backspace as
+  // `deleteContentBackward` while an IME is active, and a paste from the
+  // keyboard's own menu as `insertFromPaste`; xterm drops all three, so the
+  // correction never reaches the shell and the keyboard's next composition
+  // resends the whole word. On screen that is text that jumps and duplicates.
+  //
+  // `beforeinput` runs while the textarea still holds the previous value and
+  // carries the range being replaced, so any edit can be expressed as
+  // "backspaces, then the new text" — the same bytes a physical Backspace
+  // produces — and the scratch buffer is left empty afterwards.
+  function turnOnKeyboardCorrections(term) {
+    const area = term.textarea;
+    if (!area) return;
+    const settleText = () => {
+      // Only outside a composition: xterm reads this value to work out what it
+      // still has to send when a composition ends.
+      if (!(area.dataset.composing === '1')) area.value = '';
+    };
+    const replaced = event => {
+      const ranges = event.getTargetRanges?.() ?? [];
+      if (ranges.length) return ranges.reduce((sum, range) => sum + (range.endOffset - range.startOffset), 0);
+      return event.inputType.startsWith('delete') ? 1 : area.value.length;
+    };
+    // A physical key that xterm already sent through keydown also produces a
+    // forgotten `insertText` here; forwarding that would double every space.
+    let keyDown = false;
+    area.addEventListener('keydown', () => { keyDown = true; }, true);
+    area.addEventListener('keyup', () => { keyDown = false; }, true);
+    area.addEventListener('compositionstart', () => { area.dataset.composing = '1'; }, true);
+    area.addEventListener('compositionend', () => {
+      area.dataset.composing = '0';
+      // xterm sends the committed text on the next task; clearing after a frame
+      // keeps the next composition starting from an empty buffer.
+      requestAnimationFrame(() => settleText());
+    }, true);
+    area.addEventListener('beforeinput', event => {
+      if (area.dataset.composing === '1' || event.isComposing) return;
+      const type = event.inputType;
+      const data = event.data ?? '';
+      let bytes = '';
+      if (type === 'insertText') {
+        // xterm's own keydown already sent this one; its textarea-diff path
+        // sends the soft-keyboard version that has no keydown.
+        if (event.composed && keyDown) return;
+        bytes = data;
+      } else if (type === 'insertReplacementText' || type === 'insertFromPaste' || type === 'insertFromDrop') {
+        bytes = '\x7f'.repeat(replaced(event)) + data;
+      } else if (type === 'deleteContentBackward' || type === 'deleteWordBackward' || type === 'deleteSoftLineBackward') {
+        bytes = '\x7f'.repeat(replaced(event));
+      } else if (type === 'deleteContentForward' || type === 'deleteWordForward') {
+        bytes = '\x1b[3~'.repeat(replaced(event));
+      } else if (type === 'insertLineBreak' || type === 'insertParagraph') {
+        bytes = '\r';
+      } else {
+        return;   // Let xterm and the composition path have the rest.
+      }
+      event.preventDefault();
+      queue(bytes);
+      // preventDefault left the buffer as it was; the shell has it all now.
+      requestAnimationFrame(() => settleText());
+    }, true);
+  }
+
+  // The preedit is drawn in its own element, so it has to be given the grid's
+  // font and row box by hand. With a different box the text sits a couple of
+  // pixels off and snaps into place on commit, which reads as jumping.
+  function syncCompositionView(term) {
+    const view = term.element?.querySelector('.composition-view');
+    if (!view) return;
+    const row = surface.querySelector('.xterm-rows > div');
+    const rowHeight = row ? `${Math.round(row.getBoundingClientRect().height)}px` : '';
+    if (view.style.fontFamily !== term.options.fontFamily) {
+      view.style.fontFamily = term.options.fontFamily;
+    }
+    const size = `${term.options.fontSize}px`;
+    if (view.style.fontSize !== size) view.style.fontSize = size;
+    if (rowHeight && view.style.lineHeight !== rowHeight) view.style.lineHeight = rowHeight;
+  }
+
   function ensureTerminal() {
     if (state.term) return state.term;
     const term = new Terminal({
@@ -153,6 +234,7 @@
     term.loadAddon(fit);
     term.open(surface);
     state.term = term;
+    turnOnKeyboardCorrections(term);
     // Exposed for diagnostics and for the browsers contract that checks the
     // measured cell width; nothing in the product reads it.
     window.__tsTerminal = term;
@@ -161,6 +243,8 @@
     // theme sheet is rewritten on every palette change, so both are mirrored as
     // soon as they land.
     mirrorStyles(surface);
+    syncCompositionView(term);
+    term.onRender(() => syncCompositionView(term));
     term.onSelectionChange(() => {
       if (term.hasSelection()) placeSelectionBar();
       else selectionBar.hidden = true;
