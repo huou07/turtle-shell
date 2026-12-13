@@ -693,6 +693,21 @@ class DashboardApiTests(unittest.TestCase):
             # one whose `activate` no longer deletes the previous shell.
             self.assertRegex(response.read().decode(), r"const CACHE = 'ts-shell-v\d+';")
 
+    def test_the_build_stamp_covers_a_file_cached_only_on_first_use(self):
+        # terminal.js is fetched when the terminal is opened, not precached, so
+        # a stamp derived from the precache list would never move when the
+        # terminal changed: the worker would keep the old script forever.
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            (base / 'vendor').mkdir()
+            (base / 'index.html').write_text('<html></html>')
+            worker = base / 'vendor' / 'xterm.js'
+            worker.write_text('one')
+            before = app.shell_build_stamp(base)
+            worker.write_text('two')
+            os.utime(worker, (1_700_000_000, 1_700_000_000))
+            self.assertNotEqual(app.shell_build_stamp(base), before)
+
     def test_server_refuses_non_loopback_listener(self):
         with patch.dict(os.environ, {"HOST": "0.0.0.0"}):
             with self.assertRaisesRegex(SystemExit, "Only loopback binding"):

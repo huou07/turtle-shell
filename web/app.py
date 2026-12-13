@@ -36,21 +36,6 @@ STATIC = ROOT / "static"
 # Content types the static server answers with. Only the shell and the PWA
 # assets are listed; anything else keeps the old octet-stream default, which
 # also means a new file type has to be added here on purpose.
-# Files the service worker precaches and therefore the ones whose change must
-# move the build stamp. Kept next to STATIC_TYPES because both describe the shell.
-SHELL_FILES = (
-    "index.html",
-    "style.css",
-    "navigation.css",
-    "product.css",
-    "app.js",
-    "navigation.js",
-    "product.js",
-    "pwa.js",
-    "sw.js",
-    "manifest.webmanifest",
-)
-
 STATIC_TYPES = {
     ".html": "text/html; charset=utf-8",
     ".css": "text/css; charset=utf-8",
@@ -1180,21 +1165,22 @@ def mutate_app_registry(change: object) -> None:
 def shell_build_stamp(root: Path | None = None) -> str:
     """Identity of the shell this server is serving.
 
-    Derived from the size and modification time of every file the service worker
-    precaches. The worker compares this instead of fetching `/` and comparing
-    bytes: the HTML only changes when the markup does, so a release that touched
-    only `style.css` (2026-12-08) left every cached worker on the previous shell
-    for as long as the browser kept it.
+    Derived from the size and modification time of every file this server
+    serves, not only the ones the worker precaches. The worker compares this
+    instead of fetching `/` and comparing bytes: the HTML only changes when the
+    markup does, so a release that touched only `style.css` (2026-12-08) left
+    every cached worker on the previous shell for as long as the browser kept
+    it. The terminal script is cached on first use rather than precached, and
+    its fix has to move the stamp too, or a phone that opened the terminal once
+    keeps that build for good.
     """
     base = root or STATIC
     hasher = hashlib.sha256()
-    for name in SHELL_FILES:
-        hasher.update(name.encode())
-        try:
-            meta = (base / name).stat()
-        except OSError:
-            hasher.update(b"missing")
+    for path in sorted(base.rglob('*')):
+        if not path.is_file():
             continue
+        meta = path.stat()
+        hasher.update(path.relative_to(base).as_posix().encode())
         hasher.update(int(meta.st_size).to_bytes(8, "little"))
         hasher.update(int(meta.st_mtime_ns).to_bytes(16, "little"))
     return hasher.hexdigest()[:16]
